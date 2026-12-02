@@ -158,17 +158,17 @@ def _mime_from_content_type(ct: str) -> str:
 
 
 def _downscale_image(content: bytes) -> Optional[Tuple[bytes, str]]:
-    """把超大图片压成适合送模型的 JPEG，返回 (bytes, mime)；不适用/失败返回 None。
+    """把图片重编码成适合送模型的 JPEG，返回 (bytes, mime)；失败时返回 None。
 
     只做体积优化，不追求无损：长边缩到 `_IMAGE_DOWNSCALE_MAX_SIDE`，再按
     `_IMAGE_DOWNSCALE_JPEG_QUALITY` 重编码（PNG 截图转 JPEG 通常能小一个数量级）。
     原图带透明通道时铺白底，避免 JPEG 把透明区变成黑块。
-    任何异常（格式不支持、PIL 缺失）都返回 None，由调用方按原图继续——绝不因为缩放失败丢图。
+    重编码失败时，由调用方决定是否可继续使用原图。
     """
     try:
         from PIL import Image
     except Exception as e:
-        logger.warning(f"[图片缓存] 无法导入 PIL，跳过缩放，按原图发送: {e!r}")
+        logger.warning(f"[图片缓存] 无法导入 PIL，跳过图片重编码: {e!r}")
         return None
     try:
         with Image.open(io.BytesIO(content)) as im:
@@ -191,8 +191,25 @@ def _downscale_image(content: bytes) -> Optional[Tuple[bytes, str]]:
             im.save(buf, format="JPEG", quality=_IMAGE_DOWNSCALE_JPEG_QUALITY, optimize=True)
         return buf.getvalue(), "image/jpeg"
     except Exception as e:
-        logger.warning(f"[图片缓存] 图片缩放失败，按原图发送: {e!r}")
+        logger.warning(f"[图片缓存] 图片重编码失败: {e!r}")
         return None
+
+
+def reencode_image_data_uri_as_jpeg(data_uri: str) -> str:
+    """把被上游拒绝的内联图片重编码为 JPEG，失败时返回空字符串。"""
+    header, _, encoded = data_uri.partition(",")
+    if not (header.startswith("data:image/") and header.endswith(";base64") and encoded):
+        return ""
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        return ""
+    scaled = _downscale_image(raw)
+    if scaled is None:
+        return ""
+    content, mime = scaled
+    encoded = base64.b64encode(content).decode("ascii")
+    return f"data:{mime};base64,{encoded}"
 
 
 # 第三方上传接口对单个 multipart 字段的体积上限（实测 AnimeTrace / FastAPI 为 1024KB，

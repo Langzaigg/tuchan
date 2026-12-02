@@ -1,11 +1,17 @@
 import asyncio
+import base64
+import copy
 import importlib
+import io
+import json
 import sys
 import time
 import types
 import unittest
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from PIL import Image
 
 
 def load_openai_func():
@@ -132,6 +138,218 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
             state = {"_first_token_timeout": 0.6}
             text, _, _ = await tg._stream_once([], "chat", None, None, None, request_state=state)
             self.assertEqual(text, "来了")
+
+
+class ImageFormatRetryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        package = of.__package__
+        tools = types.ModuleType(f"{package}.llm_tool_plugins")
+        tools.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
+        tools.moss_generate = types.SimpleNamespace()
+        self.enterContext(patch.dict(sys.modules, {
+            tools.__name__: tools,
+            f"{package}.config": types.SimpleNamespace(config=types.SimpleNamespace()),
+        }))
+        self.image_cache = importlib.import_module(f"{package}.image_cache")
+        self.enterContext(patch.object(self.image_cache, "_provider_failed_images", {}))
+        with io.BytesIO() as image:
+            Image.new("RGB", (4, 4), "red").save(image, "GIF")
+            self.gif = "data:image/gif;base64," + base64.b64encode(image.getvalue()).decode("ascii")
+
+    async def request_with_image_error(self, image_url, failures=1, stream=False):
+        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator.init(["test"], {"model": "test", "enable_stream": stream})
+        prompt = [
+            {"role": "user", "content": [
+                {"type": "text", "text": "前文 [图片1]"},
+                {"type": "image_url", "image_url": {"url": image_url, "detail": "low"}},
+            ]},
+            {"role": "user", "content": "继续刚才的话题"},
+        ]
+        message = (
+            "messages[0].content[1]: An image is taken as a public https URL, or inline as a base64 "
+            "data URL of a PNG, JPEG or WebP: data:image/png;base64,..., data:image/jpeg;base64,... "
+            "or data:image/webp;base64,..."
+        )
+        error = json.dumps({"error": {"message": json.dumps({"error": {"message": message}})}})
+        requests = []
+
+        def record_request(kwargs):
+            requests.append(kwargs["messages"][0]["content"])
+            if len(requests) <= failures:
+                raise RuntimeError(f"HTTP 400: {error}")
+
+        async def stream_api(kwargs):
+            record_request(kwargs)
+            yield chunk(content="继续聊。")
+
+        async def complete_api(kwargs):
+            record_request(kwargs)
+            return {"choices": [{"message": {"content": "继续聊。"}}]}
+
+        generator._stream_iter_openai = stream_api
+        generator._request_openai_compatible = complete_api
+        on_reply_complete = AsyncMock()
+        reply, success, _, _ = await generator.stream_response(prompt, on_reply_complete=on_reply_complete)
+        self.assertTrue(success)
+        self.assertEqual(reply, "继续聊。")
+        on_reply_complete.assert_awaited_once()
+        self.assertEqual(prompt[0]["content"][1]["image_url"]["url"], image_url)
+        return requests
+
+    async def test_inline_gif_is_reencoded_in_place(self):
+        original, retried = await self.request_with_image_error(self.gif, stream=True)
+        self.assertEqual(retried[0], original[0])
+        image = retried[1]["image_url"]
+        self.assertEqual(image["detail"], "low")
+        self.assertTrue(image["url"].startswith("data:image/jpeg;base64,"))
+        with Image.open(io.BytesIO(base64.b64decode(image["url"].split(",", 1)[1]))) as decoded:
+            self.assertEqual((decoded.format, decoded.size), ("JPEG", (4, 4)))
+
+    async def test_public_url_is_retried_inline(self):
+        url = "https://example.test/photo.gif"
+        with patch.object(self.image_cache, "resolve_url", AsyncMock(return_value=self.gif)) as resolve:
+            _, retried = await self.request_with_image_error(url)
+        resolve.assert_awaited_once_with(url, force_base64=True)
+        self.assertTrue(retried[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+
+    async def test_unreadable_image_falls_back_to_text(self):
+        _, retried = await self.request_with_image_error("data:image/jpeg;base64,invalid!")
+        self.assertEqual(retried, "前文 [图片1]")
+
+    async def test_second_format_rejection_falls_back_to_text(self):
+        _, converted, retried = await self.request_with_image_error(self.gif, failures=2)
+        self.assertTrue(converted[1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertEqual(retried, "前文 [图片1]")
+
+
+class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
+    review_error = "流式响应错误 HTTP data_inspection_failed: Output data may contain inappropriate content."
+
+    def setUp(self):
+        package = of.__package__
+        plugins = types.ModuleType(f"{package}.llm_tool_plugins")
+        plugins.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
+        plugins.moss_generate = types.SimpleNamespace()
+        image_cache = types.ModuleType(f"{package}.image_cache")
+        image_cache.is_provider_image_failed = lambda _url: False
+        stats = types.ModuleType(f"{package}.stats")
+        stats.stats = types.SimpleNamespace(record_model_usage=Mock(), inc_tool_call=Mock())
+        self.enterContext(patch.dict(sys.modules, {
+            plugins.__name__: plugins,
+            image_cache.__name__: image_cache,
+            stats.__name__: stats,
+        }))
+        self.execute_tool = self.enterContext(patch.object(
+            of, "execute_tool", AsyncMock(return_value=("2 + 3 = 5", [])),
+        ))
+
+    def make_generator(self):
+        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator.init(["test"], {"model": "main", "model_mini": "mini", "enable_stream": True})
+        return generator
+
+    @staticmethod
+    def plugin_config():
+        return types.SimpleNamespace(
+            LLM_MAX_TOOL_ROUNDS=3,
+            LLM_MAX_TOTAL_TOOL_CALLS=15,
+            LLM_TOOL_LOOP_MAX_SECONDS=180,
+            TOOL_CONTEXT_TOKEN_BUDGET=16384,
+            MULTIMODAL_ENABLE=True,
+        )
+
+    def record(self, requests, kwargs, stream):
+        requests.append({
+            "stream": stream,
+            "model": kwargs["model"],
+            "messages": copy.deepcopy(kwargs["messages"]),
+        })
+
+    async def test_same_model_retry_success_does_not_use_mini(self):
+        generator = self.make_generator()
+        prompt = [
+            {"role": "user", "content": "根据工具结果回答"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_add", "type": "function",
+                "function": {"name": "calculator", "arguments": '{"a": 2, "b": 3}'},
+            }]},
+            {"role": "tool", "tool_call_id": "call_add", "name": "calculator", "content": "2 + 3 = 5"},
+        ]
+        requests = []
+
+        async def stream_api(kwargs):
+            self.record(requests, kwargs, True)
+            raise RuntimeError(self.review_error)
+            yield
+
+        async def complete_api(kwargs):
+            self.record(requests, kwargs, False)
+            return {"choices": [{"message": {"content": "原模型重试成功：5"}}]}
+
+        generator._stream_iter_openai = stream_api
+        generator._request_openai_compatible = complete_api
+        reply, success, _, _ = await generator.stream_response(prompt)
+
+        self.assertTrue(success)
+        self.assertEqual(reply, "原模型重试成功：5")
+        self.assertEqual([(r["stream"], r["model"]) for r in requests], [(True, "main"), (False, "main")])
+        self.assertEqual(requests[1]["messages"][1]["tool_calls"][0]["id"], "call_add")
+        self.assertEqual(requests[1]["messages"][2]["role"], "tool")
+        self.assertEqual(len(prompt), 3)
+
+    async def test_tool_execution_round_retries_without_replaying_tool(self):
+        generator = self.make_generator()
+        requests = []
+        streamed_text = []
+        review_raised = False
+
+        async def stream_api(kwargs):
+            self.record(requests, kwargs, True)
+            if kwargs["model"] == "main":
+                yield chunk(tool_calls=[{
+                    "index": 0, "id": "call_add", "type": "function",
+                    "function": {"name": "calculator", "arguments": '{"a": 2, "b": 3}'},
+                }])
+                return
+            yield chunk(content="摘要模型根据工具结果回答：5")
+
+        async def complete_api(kwargs):
+            self.record(requests, kwargs, False)
+            raise RuntimeError(self.review_error)
+
+        async def on_text(text):
+            nonlocal review_raised
+            streamed_text.append(text)
+            if text == "\n\n" and not review_raised:
+                review_raised = True
+                raise RuntimeError(self.review_error)
+
+        generator._stream_iter_openai = stream_api
+        generator._request_openai_compatible = complete_api
+        on_reply_complete = AsyncMock()
+        reply, success, tool_messages, _ = await generator.stream_response(
+            [{"role": "user", "content": "用工具算 2 + 3，再告诉我结果"}],
+            plugin_config=self.plugin_config(),
+            on_text=on_text,
+            on_reply_complete=on_reply_complete,
+        )
+
+        self.assertTrue(success)
+        self.assertEqual(reply, "摘要模型根据工具结果回答：5")
+        self.assertEqual(
+            [(r["stream"], r["model"]) for r in requests],
+            [(True, "main"), (False, "main"), (True, "mini")],
+        )
+        self.execute_tool.assert_awaited_once()
+        self.assertEqual([m["role"] for m in tool_messages], ["assistant", "tool"])
+        for request in requests[1:]:
+            self.assertEqual(request["messages"][-2]["tool_calls"][0]["id"], "call_add")
+            self.assertEqual(request["messages"][-1]["tool_call_id"], "call_add")
+            self.assertEqual(request["messages"][-1]["content"], "2 + 3 = 5")
+        self.assertTrue(review_raised)
+        self.assertEqual(streamed_text[-1], "摘要模型根据工具结果回答：5")
+        on_reply_complete.assert_awaited_once()
 
 
 if __name__ == "__main__":

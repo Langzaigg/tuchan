@@ -262,10 +262,11 @@ FIRST_TOKEN_TIMEOUT_SECONDS = 30.0
 FIRST_TOKEN_RETRY_TIMEOUT_SECONDS = 60.0
 
 # 内容审查拦截的降级阶梯（见 stream_response 的 except 分支）：
-#   ① 保留图片，改走**本群 profile 的 `model_mini`（摘要模型）**重试本轮——审查按上游/路由生效，
-#      mini 模型通常落在另一条通道上，换过去就有机会放行（不写死模型名，随各群 profile 走）；
-#   ② 图片被拦且仍不放行 → 剥离图片、**换回原模型**再试一次；
-#   ③ 仍被拦 → 放弃（matcher 侧只落 error log + 控制台，不入群、不清上下文）。
+#   ① 流式请求先关流式，用原模型重试当前请求一次；
+#   ② 仍被拦则保留图片和已有工具消息，改走本群 profile 的 `model_mini`（摘要模型）；
+#   ③ 仍不放行且消息带图 → 剥离图片、换回原模型再试一次；
+#   ④ 仍被拦 → 放弃（matcher 侧只落 error log + 控制台，不入群、不清上下文）。
+# 已执行的工具轮也走这套恢复：只重发当前模型请求，不重放工具或重建整个对话。
 
 # 内容审查拦截特征：阿里云 DashScope/百炼 的内容合规（DataInspectionFailed），
 # 聚合网关把请求路由到阿里系模型时会出现；OpenAI 系叫 content_filter / flagged。
@@ -288,6 +289,11 @@ def is_content_review_error(text: Optional[str]) -> bool:
     return any(marker in lower_text for marker in _CONTENT_REVIEW_MARKERS)
 
 
+_IMAGE_FORMAT_ERROR_MARKER = "an image is taken as a public https url, or inline as a base64 data url"
+_IMAGE_FORMAT_ERROR_LOCATION = re.compile(
+    r"messages\[([0-9]+)\]\.content\[([0-9]+)\]:\s*" + re.escape(_IMAGE_FORMAT_ERROR_MARKER)
+)
+
 _IMAGE_DOWNLOAD_ERROR_MARKERS = (
     "failed to download",
     "cannot download image",
@@ -300,6 +306,7 @@ _IMAGE_DOWNLOAD_ERROR_MARKERS = (
     "not a valid image",
     "does not represent a valid image",
     "unsupported media type",
+    _IMAGE_FORMAT_ERROR_MARKER,
 )
 
 
@@ -315,6 +322,43 @@ def is_image_download_error(text: Optional[str]) -> bool:
         return True
     # 泛指超时只认「下载」语境，避免把普通请求超时误判成图片问题
     return "download" in lower_text and ("timed out" in lower_text or "timeout" in lower_text)
+
+
+async def _retry_rejected_image_format(messages: List[Dict[str, Any]], err_text: str) -> bool:
+    """按 OpenAI 兼容接口报告的位置，仅替换被拒绝的图片部件。"""
+    location = _IMAGE_FORMAT_ERROR_LOCATION.search(err_text)
+    if location is None:
+        return False
+    message_idx, part_idx = map(int, location.groups())
+    if message_idx >= len(messages):
+        return False
+    message = messages[message_idx]
+    content = message.get("content")
+    if not isinstance(content, list) or part_idx >= len(content):
+        return False
+    part = content[part_idx]
+    if not isinstance(part, dict) or part.get("type") != "image_url":
+        return False
+    image = part.get("image_url") or {}
+    url = image.get("url") or ""
+
+    from . import image_cache
+
+    if url.startswith(("http://", "https://")):
+        replacement = await image_cache.resolve_url(url, force_base64=True)
+    else:
+        replacement = url
+    if replacement == url or not replacement.startswith(
+        ("data:image/png;base64,", "data:image/jpeg;base64,", "data:image/webp;base64,")
+    ):
+        replacement = image_cache.reencode_image_data_uri_as_jpeg(replacement)
+    if not replacement or replacement == url:
+        return False
+
+    new_content = list(content)
+    new_content[part_idx] = {**part, "image_url": {**image, "url": replacement}}
+    message["content"] = new_content
+    return True
 
 
 def _drop_provider_failed_images(messages: List[Dict[str, Any]]) -> int:
@@ -1926,8 +1970,9 @@ class TextGenerator(Singleton["TextGenerator"]):
         _review_original_model = ""  # 审查发生前的原模型名（剥图后换回它重试）
         _review_nonstream_retried = False  # 审查阶梯是否已用过「同模型关流式重试本轮」这一步
         _force_nonstream_round = False  # 一次性标志：置位后下一轮请求改走非流式（读取后即清零）
-        # 本轮是否已产生对外副作用（已流出文字 / 已执行工具 / 已落库）：有副作用就不能重试本轮，
-        # 否则重复发消息、重复跑画图。用 dict 存放，嵌套函数里无需 nonlocal 声明即可置位。
+        # 本轮是否已产生对外副作用（已流出文字 / 已执行工具 / 已落库）：普通错误据此避免
+        # 重复发消息、重复跑画图；内容审查例外，可保留已完成的工具链只重发当前模型请求。
+        # 用 dict 存放，嵌套函数里无需 nonlocal 声明即可置位。
         _round_fx = {"text": False, "tools": False}
 
         # 画图关键词已在 schema 构建前算好（_trigger_text / _has_draw_request）
@@ -1952,6 +1997,7 @@ class TextGenerator(Singleton["TextGenerator"]):
         # key），后台任务会顺带继承那个群的 force 模式——曾在 force 群连刷多行同类日志。
         _force_draw_request = (type == "chat" and _draw_mode == "force" and _has_draw_request)
 
+        _image_format_retried = False  # 上游拒绝图片格式时，仅原位转换重试一次
         _image_stripped = False  # 工具调用后续轮是否已剥离图片
         _bad_images_logged = False  # 跳过黑名单图片的日志只打一次（每轮都会过滤）
         _single_stripped_url: Optional[str] = None  # 本次请求只剥了一张图时的候选坏图，成功即登记
@@ -2703,7 +2749,8 @@ class TextGenerator(Singleton["TextGenerator"]):
                 self._current_chat_key = request_chat_key
                 self._current_trigger_userid = request_trigger_userid
                 await self._execute_tool_calls(messages, tool_calls, plugin_config)
-                _round_fx["tools"] = True  # 工具已执行（画图等有副作用）→ 本轮不可再重试
+                # 普通错误不再重试；内容审查可保留这条工具链重发当前请求，不会再次执行工具
+                _round_fx["tools"] = True
                 # 收集tool消息
                 for msg in messages[tool_result_start:]:
                     if msg.get("role") == "tool":
@@ -2754,15 +2801,17 @@ class TextGenerator(Singleton["TextGenerator"]):
                 # 函数体内 `type` 是那个字符串，写 `type(e)` 会直接 TypeError 把整个请求打挂。
                 err_text = f"{e.__class__.__name__}: {e}".lower()
                 # 上游内容审查拦截（阿里系 DataInspectionFailed；实测走聚合网关时会被路由到阿里系模型上）。
-                # 处置阶梯（保留原有可重试前提：本轮还没流出文字、没执行过工具）：
+                # 处置阶梯（已流出文字时不重试，避免群消息重复；工具已执行不妨碍恢复）：
                 #   ① 同模型关流式重试本轮 —— 网关输出审查只拦流式响应（逐 delta 扫描 reasoning/
                 #      content/tool_args），实测同一请求非流式原样放行，损失最小；
-                #   ② **保留图片**，改走本群 profile 的 `model_mini`（摘要模型）重试本轮 —— 换条上游通道；
+                #   ② **保留图片与已有工具消息**，改走本群 profile 的 `model_mini`（摘要模型）重试本轮；
                 #   ③ 仍不放行 → **剥离图片 + 换回原模型**重试本轮（不管拦的是图片还是文本：
                 #      带图的整条请求本身就可能被拒，剥图是放弃前的最后一次尝试）；
                 #   ④ 仍被拦 → 放弃：不再重试，按失败上报（matcher 落 error log 并发一张表情兜底）。
                 # 各步不会回环：`_review_nonstream_retried` / `_review_model_switched` / `_image_stripped` 各自只置位一次。
-                if is_content_review_error(err_text) and not _round_fx["text"] and not _round_fx["tools"]:
+                # continue 只回到下一次模型请求，messages 中已完成的 assistant(tool_calls) + tool 响应原样保留，
+                # 不会经过工具执行分支，因此即使本轮已经执行工具也不会重复产生副作用。
+                if is_content_review_error(err_text) and not _round_fx["text"]:
                     _is_image_block = "image data" in err_text
                     _cfg = request_state.get("config") if isinstance(request_state.get("config"), dict) else {}
                     _cur_model = _cfg.get("model") or ""
@@ -2817,8 +2866,7 @@ class TextGenerator(Singleton["TextGenerator"]):
                     # ④ 阶梯用尽：按失败上报（不重试、不清理上下文；matcher 会发一张表情兜底）
                     _content_review_blocked = True
                     logger.warning(f"内容审查拦截未化解，按失败上报（群里发表情兜底）: {str(e)[:200]}")
-                # provider 拉取图片失败/超时（如 400 "Download multimodal file timed out"）：
-                # 图片只是可选上下文，静默剥掉后重试本轮，不让整条请求失败（否则群里只能收到表情兜底）。
+                # provider 拒绝图片格式时先原位转换一次；转换不成或拉图失败时，剥掉图片重试本轮。
                 # 只剥一次；本轮已流出文字/执行过工具时不剥，避免重复发送或重复副作用。
                 if (
                     not _image_stripped
@@ -2827,6 +2875,14 @@ class TextGenerator(Singleton["TextGenerator"]):
                     and not _round_fx["tools"]
                     and is_image_download_error(err_text)
                 ):
+                    if (
+                        not _image_format_retried
+                        and request_state.get("protocol") not in ("anthropic", "gemini")
+                        and await _retry_rejected_image_format(messages, err_text)
+                    ):
+                        _image_format_retried = True
+                        logger.warning("provider 拒绝图片格式，已原位转换图片并重试本轮")
+                        continue
                     _img_stripped_msgs = 0
                     _stripped_urls: List[str] = []
                     for _m in messages:
@@ -2850,7 +2906,7 @@ class TextGenerator(Singleton["TextGenerator"]):
                         # 整条请求就这一张图时才能确定是它坏：剥掉后若请求成功，登记进临时黑名单
                         _single_stripped_url = _stripped_urls[0] if len(_stripped_urls) == 1 else None
                         logger.warning(
-                            f"图片拉取失败/超时，已剥离 {_img_stripped_msgs} 条消息中的图片静默重试: {str(e)[:200]}"
+                            f"图片无法提交，已剥离 {_img_stripped_msgs} 条消息中的图片静默重试: {str(e)[:200]}"
                         )
                         continue
                 # keep_reasoning=true 但 provider 不接受 reasoning_content（400）：
