@@ -50,7 +50,7 @@ data/                                         # 运行数据，勿直接编辑�
 - `OPENAI_PROFILES.default` 是真实 profile 名的**字符串指针**。解析顺序：会话选择 → default 指针 → 旧 `OPENAI_ACTIVE_PROFILE` → 首个真实 profile。
 - 所有 profile 读取走 `config.get_profile(name)`；不要直接 `.get(OPENAI_PROFILES)`。`rg model` 只改会话选择，不改全局默认。
 - 请求级 profile 快照固定本轮模型、URL、代理、key、多模态和流式设置，避免并发切换污染工具后续轮。`reasoning_effort` 仅主对话，`reasoning_effort_mini` 仅摘要/印象；未配置就不发送。
-- profile `gif_mode` 支持 `auto/video/contact_sheet/first_frame`；`auto` 仅对 OpenAI 兼容协议的 MiniMax-M4 使用视频，其余模型用拼图。
+- profile `gif_mode` 支持 `auto/video/contact_sheet/first_frame`；`auto` 对全部视觉模型统一用拼图，原生视频只在明确配置 `video` 的兼容端点启用。
 - 采样参数和 `max_tokens` 均为“配了才发”，无代码兜底值。`max_summary_tokens` 只是摘要字数软目标，不是 API 参数。
 - `postprocess` 支持 `strip_thought_prefix`、`think_leak_retry`、`no_think`、`keep_reasoning`、`no_stream`；旧布尔字段仍兼容。
 - `rg model [profile] [effort]` 支持 `low/medium/high/max/default/auto`；`default` 表示省略参数，`auto` 清除会话覆盖。
@@ -120,8 +120,8 @@ data/                                         # 运行数据，勿直接编辑�
 - `multimodal: false` 只剥请求中的 image_url，不破坏编号表；纯文本模型可通过 `vision` 获取文字描述。
 - 公开 HTTP 图片优先直传；QQ 私有域、内网及视觉/识图工具使用 base64。下载失败不回退坏 URL。
 - 图片按真实格式规范化，不受支持或超大时重编码/缩放；损坏图跳过，缩放失败继续使用原图。10MB 上限在缩放后判断。
-- 动画 GIF 必须在普通图片压缩前保留原始字节。M4 转 MP4 固定 `fps=2`、`detail=low`，本地只编码官方公式对应的实际采样帧；8 帧只是 M4 单个视觉 segment 的上限，长 GIF 不得据此截断。
-- 其他视觉模型使用带帧号/原时间的自适应 JPEG 拼图，长 GIF 可拆多张；派生内容按原图哈希+处理器版本缓存，不改 `[图片N]` 编号表，识图工具仍取原图。
+- 动画 GIF 必须在普通图片压缩前保留原始字节。`auto` 统一使用一张带帧号/原时间的自适应 JPEG 拼图：80ms 基础间隔，短图少取、长图增大间隔，上限 25 帧；网格按长宽比与分辨率选择，先保证动作计数与角色细节。派生内容按原图哈希+处理器版本缓存，不改 `[图片N]` 编号表，识图工具仍取原图。
+- 显式 `video` 模式转 MP4 固定 `fps=2`、`detail=low`，本地只编码官方公式对应的实际采样帧；8 帧只是 M4 单个视觉 segment 的上限，长 GIF 不得据此截断。
 - 视频编码失败或 provider 400 拒绝 `video_url` 时，当前轮原位回退同一 GIF 的拼图；保留工具链，不重放工具。只有整个处理失败才退化为首帧 JPEG。
 - provider 失败图黑名单只在“单图且剥图后成功”时登记，避免多图误伤；命中后仅剥请求副本，不改文本编号和可见表。
 - 第三方字段有体积限制时使用 `shrink_data_uri()`；不要把大图 base64 无压缩塞入请求。

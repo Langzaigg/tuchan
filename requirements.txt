@@ -23,7 +23,6 @@ pydantic==1.10.26
 loguru==0.7.2
 APScheduler==3.10.4
 Pillow==9.5.0
-imageio-ffmpeg==0.8.2  # GIF → M4 MP4（自带 ffmpeg，无需系统安装）
 psutil==6.1.0
 tiktoken==0.12.0
 jieba==0.42.1
@@ -36,3 +35,4 @@ trafilatura==2.1.0
 #   ujson                        # JSON 加速（未安装时回退标准库 json）
 #   numpy                        # text_func 记忆增强（遗留功能，未安装自动关闭）
 #   nonebot-plugin-gocqhttp      # InlineGoCQHTTP 内置协议端（需 config.yml 中 enabled: true）
+#   imageio-ffmpeg==0.8.2        # 仅显式 gif_mode=video 时需要；auto 统一拼图，无需安装

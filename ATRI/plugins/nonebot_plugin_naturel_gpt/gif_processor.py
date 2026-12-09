@@ -9,20 +9,23 @@ import subprocess
 import tempfile
 from typing import Any, Dict, Iterator, List, Sequence, Tuple
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageStat
 
-GIF_PROCESSOR_VERSION = 1
+GIF_PROCESSOR_VERSION = 3
 M4_GIF_FPS = 2
 M4_MAX_SECONDS = 30 * 60
 M4_MAX_PIXELS_PER_PAIR = 301_056_000
 M4_MAX_LONG_SIDE = 504
 MAX_GIF_SOURCE_BYTES = 32 * 1024 * 1024
 MAX_GIF_SOURCE_FRAMES = 2000
-SHEET_MAX_TOTAL_FRAMES = 48
-SHEET_MAX_FRAMES_PER_SHEET = 12
+# 实测同一张高密度拼图：25 帧时 M4/DeepSeek 均能正确计数并保留角色细节；
+# 32 帧时 DeepSeek 开始漏计。25 是经验上限，不再按时长强制压低到 2fps。
+SHEET_MAX_TOTAL_FRAMES = 25
+SHEET_MAX_FRAMES_PER_SHEET = 25
+SHEET_BASE_INTERVAL_MS = 80
 SHEET_MAX_PIXELS = 1300 * 1300
 SHEET_MAX_SIDE = 1600
-SHEET_MIN_CELL_SHORT_SIDE = 192
+SHEET_MIN_CELL_SHORT_SIDE = 240
 SHEET_LABEL_HEIGHT = 24
 
 
@@ -86,12 +89,9 @@ def _sample_indices(info: Dict[str, Any], mode: str) -> List[int]:
             raise ValueError("GIF 超过 M4 的 30 分钟视频上限")
         source_indices = list(range(info["frames"]))
     else:
-        # 图片通道最多 48 个有效时刻（通常 1～4 张拼图）；长动画自动降低有效采样率。
-        count = min(
-            int(info["unique_frames"]),
-            SHEET_MAX_TOTAL_FRAMES,
-            _round_duration_frames(duration),
-        )
+        # 以实测 GIF 的 80ms 为基础间隔；短 GIF 少取，长 GIF 增大间隔，单图最多 25 帧。
+        time_count = max(1, int(math.ceil(info["duration_ms"] / float(SHEET_BASE_INTERVAL_MS))))
+        count = min(int(info["unique_frames"]), SHEET_MAX_TOTAL_FRAMES, time_count)
         source_indices = list(info["unique_indices"])
     if count <= 1:
         return source_indices[:1]
@@ -190,8 +190,8 @@ def encode_m4_video(raw: bytes) -> Tuple[bytes, Dict[str, Any]]:
 def _layout_for_count(count: int, width: int, height: int) -> Dict[str, Any]:
     """枚举小网格，在总像素预算内兼顾空格、画幅和单格有效分辨率。"""
     candidates = []
-    for rows in range(1, 5):
-        for cols in range(1, 5):
+    for rows in range(1, 7):
+        for cols in range(1, 7):
             capacity = rows * cols
             if capacity < count or capacity > SHEET_MAX_FRAMES_PER_SHEET:
                 continue
@@ -223,25 +223,6 @@ def _layout_for_count(count: int, width: int, height: int) -> Dict[str, Any]:
     return min(candidates, key=lambda item: item["score"])
 
 
-def _max_frames_per_sheet(width: int, height: int) -> int:
-    for count in range(SHEET_MAX_FRAMES_PER_SHEET, 0, -1):
-        if not _layout_for_count(count, width, height)["too_small"]:
-            return count
-    return 1
-
-
-def _balanced_chunks(frames: List[Dict[str, Any]], maximum: int) -> List[List[Dict[str, Any]]]:
-    sheet_count = int(math.ceil(len(frames) / float(maximum)))
-    base, extra = divmod(len(frames), sheet_count)
-    sizes = [base + (1 if i < extra else 0) for i in range(sheet_count)]
-    groups = []
-    offset = 0
-    for size in sizes:
-        groups.append(frames[offset:offset + size])
-        offset += size
-    return groups
-
-
 def _font() -> Any:
     try:
         return ImageFont.truetype("DejaVuSans.ttf", 15)
@@ -250,51 +231,44 @@ def _font() -> Any:
 
 
 def build_contact_sheets(raw: bytes) -> Tuple[List[bytes], Dict[str, Any]]:
-    """按时序采样并生成一张或多张 JPEG 拼图；帧数与网格均随内容自适应。"""
+    """始终生成一张 JPEG 拼图；80ms 基础间隔，最多 25 帧，网格随画幅调整。"""
     info = inspect_gif(raw)
     if not info["animated"]:
         raise ValueError("静态 GIF 不需要拼图")
     indices = _sample_indices(info, "contact_sheet")
     frames = [
-        {"image": frame, "source_index": source_index, "start_ms": start_ms, "sample_index": sample_index}
-        for sample_index, (frame, source_index, start_ms) in enumerate(iter_sampled_frames(raw, info, indices))
+        {"image": frame, "start_ms": start_ms, "sample_index": sample_index}
+        for sample_index, (frame, _, start_ms) in enumerate(iter_sampled_frames(raw, info, indices))
     ]
     if not frames:
         raise ValueError("GIF 没有可用帧")
-    maximum = _max_frames_per_sheet(info["width"], info["height"])
-    groups = _balanced_chunks(frames, maximum)
-    output: List[bytes] = []
-    layouts = []
+    layout = _layout_for_count(len(frames), info["width"], info["height"])
+    cell_w, cell_h = layout["cell_w"], layout["cell_h"]
+    sheet = Image.new(
+        "RGB",
+        (layout["cols"] * cell_w, layout["rows"] * (cell_h + SHEET_LABEL_HEIGHT)),
+        (255, 255, 255),
+    )
+    draw = ImageDraw.Draw(sheet)
     font = _font()
-    for sheet_index, group in enumerate(groups):
-        layout = _layout_for_count(len(group), info["width"], info["height"])
-        cell_w, cell_h = layout["cell_w"], layout["cell_h"]
-        sheet = Image.new(
-            "RGB",
-            (layout["cols"] * cell_w, layout["rows"] * (cell_h + SHEET_LABEL_HEIGHT)),
-            (255, 255, 255),
-        )
-        draw = ImageDraw.Draw(sheet)
-        for local_index, item in enumerate(group):
-            row, col = divmod(local_index, layout["cols"])
-            x, y = col * cell_w, row * (cell_h + SHEET_LABEL_HEIGHT)
-            frame = item["image"]
-            if frame.size != (cell_w, cell_h):
-                frame = frame.resize((cell_w, cell_h), Image.LANCZOS)
-            sheet.paste(frame, (x, y + SHEET_LABEL_HEIGHT))
-            label = f"{item['sample_index'] + 1}  {item['start_ms'] / 1000.0:.2f}s"
-            draw.text((x + 5, y + 4), label, fill=(20, 20, 20), font=font)
-        buf = io.BytesIO()
-        sheet.save(buf, format="JPEG", quality=85, optimize=True)
-        output.append(buf.getvalue())
-        layouts.append({
-            "rows": layout["rows"], "cols": layout["cols"], "frames": len(group),
-            "sheet": sheet_index + 1, "sheets": len(groups),
-        })
-    return output, {
+    for local_index, item in enumerate(frames):
+        row, col = divmod(local_index, layout["cols"])
+        x, y = col * cell_w, row * (cell_h + SHEET_LABEL_HEIGHT)
+        frame = item["image"]
+        if frame.size != (cell_w, cell_h):
+            frame = frame.resize((cell_w, cell_h), Image.LANCZOS)
+        sheet.paste(frame, (x, y + SHEET_LABEL_HEIGHT))
+        label = f"{item['sample_index'] + 1}  {item['start_ms'] / 1000.0:.2f}s"
+        draw.text((x + 5, y + 4), label, fill=(20, 20, 20), font=font)
+    buf = io.BytesIO()
+    sheet.save(buf, format="JPEG", quality=85, optimize=True)
+    return [buf.getvalue()], {
         **{k: v for k, v in info.items() if k not in {"durations", "starts", "hashes", "unique_indices"}},
         "sampled_frames": len(frames),
-        "layouts": layouts,
+        "layouts": [{
+            "rows": layout["rows"], "cols": layout["cols"], "frames": len(frames),
+            "sheet": 1, "sheets": 1,
+        }],
     }
 
 

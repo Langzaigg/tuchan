@@ -23,7 +23,7 @@
 
 | 特性 | 说明 |
 |------|------|
-| 🖼️ 多模态群聊 | 支持 OneBot v11 图片与 GIF；M4 走原生视频，其他视觉模型使用时序拼图，内置缓存与上下文图片门控。 |
+| 🖼️ 多模态群聊 | 支持 OneBot v11 图片与 GIF；默认向各视觉模型提供自适应时序拼图，内置缓存与上下文图片门控。 |
 | 🛠️ 原生工具调用 | 使用 OpenAI-compatible Tool Calling，内置搜索、网页抓取、Pixiv、Bangumi 等工具，可通过 `LLM_DISABLED_TOOLS` 按需禁用。 |
 | 🎭 动态人格系统 | 人格从 `config/personas/` 热加载，支持 `.md` 单文件和 skill 文件夹两种格式，运行时可切换。 |
 | 🧠 智能上下文管理 | per-turn 触发者印象、非触发消息缓冲、上下文压缩摘要、按完整轮次裁剪、孤立消息清理，兼顾长对话连贯性与 prompt 稳定性。 |
@@ -180,7 +180,7 @@ OPENAI_PROFILES:
 - `api_keys`：一个 profile 可填多个 key，**恒定优先使用第一个**。只有出现 key 自身的问题（401/403 鉴权失败、402 额度耗尽、429 限流）才顺延到下一个 key，并把失败的 key 冷却 5 分钟；冷却到期自动回到第一个 key。参数错误、超时等与 key 无关的错误不会换 key。
 - `extra_prompt`：模型专用追加提示词，会注入到 System 2 末尾，用于特定模型调优。
 - `reasoning_effort`：可选，主对话的思考强度（`low` / `medium` / `high` / `max`），不配则请求里完全不传；摘要/印象用 `reasoning_effort_mini` 单独配置，二者互不带跑。
-- `gif_mode`：动图输入方式，可选 `auto`（默认）、`video`、`contact_sheet`、`first_frame`。`auto` 对 MiniMax-M4 使用原生视频，其余视觉模型使用时序拼图。
+- `gif_mode`：动图输入方式，可选 `auto`（默认）、`video`、`contact_sheet`、`first_frame`。`auto` 对所有视觉模型统一使用时序拼图；`video` 只用于已确认兼容 `video_url` 的端点。
 - `no_think`：`true` 时在响应规则中注入 `/no_think` 指令，用于显式关闭模型思考（默认 `false`）。
 - `keep_reasoning`：`true` 时跨轮持久化历史中的 `reasoning_content` 随请求发送（默认 `false`，provider 400 拒绝时自动剥离重试一次）；同一轮工具循环内的思考链始终保留。
 - `think_leak_retry`：`true` 时启用**思考泄漏重试**（默认 `false`）。判定：本轮**没有收到 `reasoning_content`**，正文却超过 `think_leak_retry_chars`（默认 100 字）——带工具的回复轮/中间轮最容易出现这种情况，故不区分是否带 `tool_calls`。命中后本轮文本压住不发、**原样重发一次请求**（不改 `messages`、不加提示，保住前缀缓存），重试结果直接按正常路径输出、不做额外处理。中途收到 `reasoning_content` 立即判定正常并放行，不影响流式延迟。`no_think: true` 的 profile 与摘要/印象后台任务不参与。
@@ -231,9 +231,9 @@ MULTIMODAL_IMAGE_FRESH_MINUTES: 60
 
 - 插件会读取 OneBot v11 `image` 消息段中的图片 URL。
 - 图片会作为 OpenAI-compatible 的 `image_url` 内容传给模型，并就地保留在发出它的那条消息里（含群聊上下文块），每轮原样重发以命中前缀缓存。
-- 动画 GIF 不再原样交给只读首帧的图片接口。MiniMax-M4 默认转为 `video_url`，固定 `fps=2`、`detail=low`；本地只编码官方公式对应的实际采样帧，长 GIF 会跨多个视觉 segment，不限制为 8 帧。
-- 其他视觉模型默认收到带帧号与原时间标签的 JPEG 时序拼图。帧数随有效帧和时长调整，网格按画幅与像素预算选择；长 GIF 可拆成多张拼图，而非固定 2×2。
-- M4 视频使用 H.264/MP4（CRF28），依赖 `imageio-ffmpeg` 自带的 FFmpeg；编码失败或 provider 400 拒绝视频时，自动回退到同一原图的时序拼图。处理失败才退化为首帧 JPEG。
+- 动画 GIF 不再原样交给只读首帧的图片接口。`auto` 对 M4、DeepSeek 等视觉模型统一提供带帧号与原时间标签的 JPEG 时序拼图，避免模型支持视频但中转网关不支持 `video_url` 的兼容问题。
+- 始终只生成一张拼图，以 80ms 为基础采样间隔：短 GIF 自然少取帧，长 GIF 增大间隔，最多 25 帧。网格按画幅、单格清晰度与像素预算自适应（如 4×6、6×4、5×5），避免固定 2×2 漏计动作或丢失角色细节。
+- 仅显式 `gif_mode: video` 时转为 H.264/MP4（固定 `fps=2`、`detail=low`、CRF28），需要可选依赖 `imageio-ffmpeg`。编码失败或 provider 400 拒绝视频时，自动回退到同一原图的时序拼图；处理失败才退化为首帧 JPEG。
 - 动图派生内容按原文件哈希与处理器版本缓存，保持跨轮字节稳定；`[图片N]` 与工具取原图的编号表不变。
 - `MULTIMODAL_IMAGE_FRESH_MINUTES` 是统一有效期；过期按 30 分钟量化，整点和半点批量退场并重新编号，过期图片在文本中显示为 `[图片已过期]`。
 - `MULTIMODAL_MAX_IMAGES` 是上下文中可见图片总数上限（默认 4），超限时只保留当前触发消息中的图片。

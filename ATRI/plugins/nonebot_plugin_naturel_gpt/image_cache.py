@@ -457,11 +457,8 @@ def resolve_gif_mode(profile: Optional[Dict[str, Any]]) -> str:
         mode = "auto"
     if mode != "auto":
         return mode
-    model = str(profile.get("model") or "").strip().lower()
-    protocol = str(profile.get("protocol") or "openai").strip().lower()
-    # M4 官方 OpenAI 兼容端点支持 video_url；其他模型默认走通用时序拼图。
-    if model in {"minimax-m4", "minimax/minimax-m4"} and protocol in {"", "openai"}:
-        return "video"
+    # 模型支持视频不等于中转网关支持 video_url。auto 统一走确定性拼图；
+    # 原生视频只留给明确配置 gif_mode=video 的已知兼容端点。
     return "contact_sheet"
 
 
@@ -630,12 +627,10 @@ def format_gif_note(number: int, meta: Dict[str, Any]) -> str:
         return f"[图片{number}为动图：原{duration:.2f}秒/{source_frames}帧，按2fps采样{sampled}帧]"
     layouts = meta.get("layouts") or []
     if kind == "contact_sheet" and layouts:
-        layout_text = "；".join(
-            f"第{item['sheet']}张{item['cols']}列{item['rows']}行" for item in layouts
-        )
+        layout = layouts[0]
         return (
             f"[图片{number}为动图：原{duration:.2f}秒/{source_frames}帧，采样{sampled}帧，"
-            f"共{len(layouts)}张拼图（{layout_text}）；每张按从左到右、从上到下阅读，格内标注原时间]"
+            f"拼成{layout['cols']}列{layout['rows']}行；按从左到右、从上到下阅读，格内标注原时间]"
         )
     return ""
 
