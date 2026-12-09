@@ -3,7 +3,10 @@
 直传优先：公开可访问的 http(s) 图片 URL（非 QQ 私有域、非内网地址）直接原样传给 API，
 不下载不缓存，省去每轮请求重传 base64 的开销；provider 拉取失败时由 matcher 标记
 `mark_passthrough_failed()` 回退为 base64 下载。QQ 私有域（rkey 时效/Referer 限制）、
-内网地址与 file:/// 始终走 base64 下载（API 侧无法访问）。"""
+内网地址与 file:/// 始终走 base64 下载（API 侧无法访问）。
+
+聊天主链路另由 `resolve_chat_media()` 处理动画 GIF：在普通图片压缩前保留原始帧，
+按 profile 生成 M4 MP4 或通用时序拼图；识图工具继续使用原有 `resolve_urls()` 原图链路。"""
 
 import asyncio
 import base64
@@ -11,8 +14,8 @@ import hashlib
 import io
 import ipaddress
 import time
-from typing import Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -52,6 +55,13 @@ _cache_total_bytes: int = 0
 _known_bad_urls: Set[str] = set()
 # 记录 provider 拉取失败的直传 URL，命中后回退为 base64 下载
 _passthrough_bad: Set[str] = set()
+
+# GIF 原文件与派生媒体独立缓存，不影响普通图片直传和识图工具的原图解析。
+_MAX_GIF_SOURCE_CACHE_BYTES = 64 * 1024 * 1024
+_MAX_GIF_DERIVED_CACHE_BYTES = 100 * 1024 * 1024
+_gif_source_cache: Dict[str, Tuple[bytes, float]] = {}
+_gif_derived_cache: Dict[str, Tuple[List[Dict[str, Any]], Dict[str, Any], int, float]] = {}
+_video_source_urls: Dict[str, str] = {}
 
 
 def _is_data_uri(url: str) -> bool:
@@ -317,37 +327,34 @@ def _normalize_image_for_api(content: bytes) -> Optional[Tuple[bytes, str]]:
     return None
 
 
-async def _download_as_data_uri(url: str) -> Optional[str]:
-    """下载远程图片并转为 data URI；超大图/非主流格式先规范化再转"""
+def _read_local_image(url: str) -> bytes:
+    path = unquote(urlparse(url).path)
+    if path.startswith("/") and len(path) > 2 and path[2] == ":":
+        path = path[1:]
+    with open(path, "rb") as f:
+        return f.read(32 * 1024 * 1024 + 1)
+
+
+async def _download_raw_image(url: str) -> Optional[Tuple[bytes, str]]:
+    """取得真实图片字节；GIF 在进入普通图片压缩前必须先保留完整动画。"""
     try:
+        if _is_data_uri(url):
+            header, _, encoded = url.partition(",")
+            if not header.endswith(";base64"):
+                return None
+            return base64.b64decode(encoded, validate=True), header[5:-7]
+        if url.startswith("file:///"):
+            return await asyncio.to_thread(_read_local_image, url), "image/unknown"
         headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         }
-        # QQ 图片域名需要 Referer
         if "qpic.cn" in url or "qq.com" in url:
             headers["Referer"] = "https://im.qq.com/"
         async with httpx.AsyncClient(timeout=_DOWNLOAD_TIMEOUT, follow_redirects=True, headers=headers) as client:
             resp = await client.get(url)
             resp.raise_for_status()
-            raw = resp.content
-            declared_mime = _mime_from_content_type(resp.headers.get("content-type", ""))
-            normalized = _normalize_image_for_api(raw)
-            if normalized is None:
-                logger.warning(f"[图片缓存] 图片无法识别或格式不受支持，跳过（声明类型 {declared_mime}）: {url[:80]}")
-                return None
-            content, mime = normalized
-            if content is not raw:
-                logger.info(
-                    f"[图片缓存] 图片已规范化 {len(raw) / 1024:.0f}KB → {len(content) / 1024:.0f}KB（{mime}）: {url[:80]}"
-                )
-            if len(content) > _MAX_SINGLE_IMAGE_BYTES:
-                logger.warning(f"[图片缓存] 图片过大 ({len(content)} bytes)，跳过: {url[:80]}")
-                return None
-            b64 = base64.b64encode(content).decode("ascii")
-            return f"data:{mime};base64,{b64}"
+            return resp.content, _mime_from_content_type(resp.headers.get("content-type", ""))
     except Exception as e:
-        # QQ 多媒体域名（multimedia.nt.qq.com.cn 等）的 URL 带有时效性 rkey，
-        # 过期后 400 是预期行为，降级为 DEBUG 避免刷屏
         is_qq_media = "multimedia.nt.qq.com.cn" in url or "multimedia.qq.com" in url
         if is_qq_media:
             _known_bad_urls.add(url)
@@ -355,6 +362,28 @@ async def _download_as_data_uri(url: str) -> Optional[str]:
         else:
             logger.warning(f"[图片缓存] 下载失败: {e} | {url[:80]}")
         return None
+
+
+async def _download_as_data_uri(url: str) -> Optional[str]:
+    """下载远程图片并转为 data URI；超大图/非主流格式先规范化再转"""
+    downloaded = await _download_raw_image(url)
+    if downloaded is None:
+        return None
+    raw, declared_mime = downloaded
+    normalized = _normalize_image_for_api(raw)
+    if normalized is None:
+        logger.warning(f"[图片缓存] 图片无法识别或格式不受支持，跳过（声明类型 {declared_mime}）: {url[:80]}")
+        return None
+    content, mime = normalized
+    if content is not raw:
+        logger.info(
+            f"[图片缓存] 图片已规范化 {len(raw) / 1024:.0f}KB → {len(content) / 1024:.0f}KB（{mime}）: {url[:80]}"
+        )
+    if len(content) > _MAX_SINGLE_IMAGE_BYTES:
+        logger.warning(f"[图片缓存] 图片过大 ({len(content)} bytes)，跳过: {url[:80]}")
+        return None
+    b64 = base64.b64encode(content).decode("ascii")
+    return f"data:{mime};base64,{b64}"
 
 
 async def resolve_url(url: str, force_base64: bool = False) -> str:
@@ -419,6 +448,229 @@ async def resolve_urls_keep_order(urls: List[str], force_base64: bool = False) -
     return [(mapping.get(u) or "") if u else "" for u in urls]
 
 
+def resolve_gif_mode(profile: Optional[Dict[str, Any]]) -> str:
+    """profile.gif_mode：auto（默认）/ video / contact_sheet / first_frame。"""
+    profile = profile or {}
+    mode = str(profile.get("gif_mode") or "auto").strip().lower()
+    if mode not in {"auto", "video", "contact_sheet", "first_frame"}:
+        logger.warning(f"未知 gif_mode={mode}，回退 auto")
+        mode = "auto"
+    if mode != "auto":
+        return mode
+    model = str(profile.get("model") or "").strip().lower()
+    protocol = str(profile.get("protocol") or "openai").strip().lower()
+    # M4 官方 OpenAI 兼容端点支持 video_url；其他模型默认走通用时序拼图。
+    if model in {"minimax-m4", "minimax/minimax-m4"} and protocol in {"", "openai"}:
+        return "video"
+    return "contact_sheet"
+
+
+def _looks_like_gif_url(url: str) -> bool:
+    if url.lower().startswith("data:image/gif"):
+        return True
+    parsed = urlparse(url)
+    text = (parsed.path + "?" + parsed.query).lower()
+    return ".gif" in parsed.path.lower() or "format=gif" in text or "type=gif" in text
+
+
+def _media_key(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8", "ignore")).hexdigest()
+
+
+def _cache_gif_source(url: str, raw: bytes) -> None:
+    _gif_source_cache[url] = (raw, time.time())
+    total = sum(len(item[0]) for item in _gif_source_cache.values())
+    while _gif_source_cache and total > _MAX_GIF_SOURCE_CACHE_BYTES:
+        oldest = min(_gif_source_cache, key=lambda key: _gif_source_cache[key][1])
+        total -= len(_gif_source_cache.pop(oldest)[0])
+
+
+def _cache_gif_derived(key: str, parts: List[Dict[str, Any]], meta: Dict[str, Any]) -> None:
+    size = sum(len(str(part.get("image_url", {}).get("url", ""))) + len(str(part.get("video_url", {}).get("url", ""))) for part in parts)
+    _gif_derived_cache[key] = (parts, meta, size, time.time())
+    total = sum(item[2] for item in _gif_derived_cache.values())
+    while _gif_derived_cache and total > _MAX_GIF_DERIVED_CACHE_BYTES:
+        oldest = min(_gif_derived_cache, key=lambda item: _gif_derived_cache[item][3])
+        total -= _gif_derived_cache.pop(oldest)[2]
+
+
+async def _process_gif(url: str, raw: bytes, mode: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    from . import gif_processor
+
+    _cache_gif_source(url, raw)
+    source_hash = hashlib.sha256(raw).hexdigest()
+    cache_key = f"{source_hash}:{gif_processor.GIF_PROCESSOR_VERSION}:{mode}"
+    cached = _gif_derived_cache.get(cache_key)
+    if cached:
+        _gif_derived_cache[cache_key] = (cached[0], cached[1], cached[2], time.time())
+        for part in cached[0]:
+            if part.get("type") == "video_url":
+                data_uri = str((part.get("video_url") or {}).get("url") or "")
+                if data_uri:
+                    _video_source_urls[_media_key(data_uri)] = url
+        return cached[0], cached[1]
+    actual_mode = mode
+    try:
+        if mode == "video":
+            try:
+                content, meta = await asyncio.to_thread(gif_processor.encode_m4_video, raw)
+                data_uri = gif_processor.mp4_data_uri(content)
+                parts = [{
+                    "type": "video_url",
+                    "video_url": {"url": data_uri, "fps": gif_processor.M4_GIF_FPS, "detail": "low"},
+                }]
+                _video_source_urls[_media_key(data_uri)] = url
+                meta["kind"] = "video"
+            except Exception as e:
+                logger.warning(f"[GIF] 视频编码失败，回退时序拼图: {e!r}")
+                actual_mode = "contact_sheet"
+        if actual_mode == "contact_sheet":
+            sheets, meta = await asyncio.to_thread(gif_processor.build_contact_sheets, raw)
+            parts = [{"type": "image_url", "image_url": {"url": gif_processor.jpeg_data_uri(sheet)}} for sheet in sheets]
+            meta["kind"] = "contact_sheet"
+        elif actual_mode == "first_frame":
+            raise ValueError("按配置仅保留首帧")
+        if not parts:
+            raise ValueError("GIF 未生成可用媒体")
+    except Exception as e:
+        if mode != "first_frame":
+            logger.warning(f"[GIF] 动图处理失败，仅保留首帧: {e!r}")
+        try:
+            content = await asyncio.to_thread(gif_processor.first_frame_jpeg, raw)
+            parts = [{"type": "image_url", "image_url": {"url": gif_processor.jpeg_data_uri(content)}}]
+            meta = {"kind": "first_frame", "animated": True, "configured": mode == "first_frame"}
+        except Exception as fallback_error:
+            logger.warning(f"[GIF] 首帧兜底也失败: {fallback_error!r}")
+            return [], {}
+    _cache_gif_derived(cache_key, parts, meta)
+    return parts, meta
+
+
+async def _resolve_chat_media_one(url: str, profile: Optional[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """聊天主链路专用：普通图片保持原逻辑，动画 GIF 进入视频/拼图处理器。"""
+    global _cache_total_bytes
+    if not url:
+        return [], {}
+    needs_raw = (
+        _looks_like_gif_url(url)
+        or bool(profile and profile.get("force_base64"))
+        or url in _passthrough_bad
+        or not _is_direct_passable(url)
+    )
+    if not needs_raw:
+        resolved = await resolve_url(url)
+        return ([{"type": "image_url", "image_url": {"url": resolved}}] if resolved else []), {}
+    cached_image = _cache.get(url)
+    if cached_image and not cached_image[0].startswith("data:image/gif"):
+        _cache[url] = (cached_image[0], cached_image[1], time.time())
+        return [{"type": "image_url", "image_url": {"url": cached_image[0]}}], {}
+    cached_source = _gif_source_cache.get(url)
+    if cached_source:
+        _gif_source_cache[url] = (cached_source[0], time.time())
+        raw, declared_mime = cached_source[0], "image/gif"
+    elif cached_image:
+        raw = base64.b64decode(cached_image[0].split(",", 1)[1], validate=True)
+        declared_mime = "image/gif"
+    else:
+        downloaded = await _download_raw_image(url)
+        if downloaded is None:
+            return [], {}
+        raw, declared_mime = downloaded
+    if _sniff_image_format(raw) == "GIF":
+        try:
+            from . import gif_processor
+            info = gif_processor.inspect_gif(raw)
+            if info["animated"]:
+                return await _process_gif(url, raw, resolve_gif_mode(profile))
+        except Exception as e:
+            logger.warning(f"[GIF] 读取动画信息失败: {e!r}")
+    normalized = _normalize_image_for_api(raw)
+    if normalized is None:
+        logger.warning(f"[图片缓存] 图片无法识别或格式不受支持，跳过（声明类型 {declared_mime}）: {url[:80]}")
+        return [], {}
+    content, mime = normalized
+    if len(content) > _MAX_SINGLE_IMAGE_BYTES:
+        return [], {}
+    data_uri = f"data:{mime};base64,{base64.b64encode(content).decode('ascii')}"
+    if not _is_data_uri(url) and not url.startswith("file:///"):
+        existing = _cache.get(url)
+        size = len(data_uri.encode("utf-8"))
+        if existing and existing[0] == data_uri:
+            _cache[url] = (data_uri, size, time.time())
+        else:
+            previous_size = existing[1] if existing else 0
+            _evict_lru(max(0, size - previous_size))
+            _cache[url] = (data_uri, size, time.time())
+            _cache_total_bytes += size - previous_size
+    return [{"type": "image_url", "image_url": {"url": data_uri}}], {}
+
+
+async def resolve_chat_media(
+    urls: List[str], profile: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
+    """批量解析聊天媒体；同一 URL 只处理一次，返回原 URL 到内容块/动图元数据的映射。"""
+    unique_urls = list(dict.fromkeys(url for url in urls if url))
+    results = await asyncio.gather(*(_resolve_chat_media_one(url, profile) for url in unique_urls))
+    return (
+        {url: result[0] for url, result in zip(unique_urls, results)},
+        {url: result[1] for url, result in zip(unique_urls, results) if result[1]},
+    )
+
+
+def format_gif_note(number: int, meta: Dict[str, Any]) -> str:
+    """把动图采样语义附在原图片编号旁；文本随内容确定，不逐轮变化。"""
+    kind = meta.get("kind")
+    if kind == "first_frame":
+        reason = "按配置" if meta.get("configured") else "处理失败，"
+        return f"[图片{number}为动图，{reason}仅显示首帧]"
+    duration = float(meta.get("duration_ms", 0)) / 1000.0
+    source_frames = int(meta.get("frames", 0) or 0)
+    sampled = int(meta.get("sampled_frames", 0) or 0)
+    if kind == "video":
+        return f"[图片{number}为动图：原{duration:.2f}秒/{source_frames}帧，按2fps采样{sampled}帧]"
+    layouts = meta.get("layouts") or []
+    if kind == "contact_sheet" and layouts:
+        layout_text = "；".join(
+            f"第{item['sheet']}张{item['cols']}列{item['rows']}行" for item in layouts
+        )
+        return (
+            f"[图片{number}为动图：原{duration:.2f}秒/{source_frames}帧，采样{sampled}帧，"
+            f"共{len(layouts)}张拼图（{layout_text}）；每张按从左到右、从上到下阅读，格内标注原时间]"
+        )
+    return ""
+
+
+async def fallback_videos_to_sheets(messages: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
+    """provider 400 拒绝 video_url 时，用同一原 GIF 的确定性拼图原位替换。"""
+    changed = False
+    result: List[Dict[str, Any]] = []
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list) or not any(isinstance(part, dict) and part.get("type") == "video_url" for part in content):
+            result.append(message)
+            continue
+        new_content: List[Any] = []
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "video_url":
+                new_content.append(part)
+                continue
+            data_uri = str((part.get("video_url") or {}).get("url") or "")
+            source_url = _video_source_urls.get(_media_key(data_uri))
+            if not source_url:
+                new_content.append(part)
+                continue
+            parts, _ = await _resolve_chat_media_one(source_url, {"gif_mode": "contact_sheet"})
+            if parts:
+                new_content.extend(parts)
+                changed = True
+            else:
+                new_content.append(part)
+        copied = dict(message)
+        copied["content"] = new_content
+        result.append(copied)
+    return result, changed
+
+
 def collect_active_urls(messages: List) -> Set[str]:
     """从 prompt_messages 中收集所有仍在上下文中的图片 URL"""
     from .persistent_data_manager import ChatMessageData
@@ -426,7 +678,7 @@ def collect_active_urls(messages: List) -> Set[str]:
     for item in messages:
         if isinstance(item, ChatMessageData) and item.images:
             for url in item.images:
-                if url and not _is_data_uri(url):
+                if url and (not _is_data_uri(url) or url.startswith("data:image/gif")):
                     active.add(url)
     return active
 
@@ -444,6 +696,12 @@ def purge_stale(active_urls: Set[str]) -> None:
     stale_pt = [u for u in _passthrough_bad if u not in active_urls]
     for u in stale_pt:
         _passthrough_bad.discard(u)
+    stale_gif = [u for u in _gif_source_cache if u not in active_urls]
+    for u in stale_gif:
+        _gif_source_cache.pop(u, None)
+    stale_videos = [key for key, source_url in _video_source_urls.items() if source_url not in active_urls]
+    for key in stale_videos:
+        _video_source_urls.pop(key, None)
     if stale:
         logger.info(f"[图片缓存] 清除 {len(stale)} 条过期缓存, 剩余 {_cache_total_bytes} bytes")
     if stale_bad:

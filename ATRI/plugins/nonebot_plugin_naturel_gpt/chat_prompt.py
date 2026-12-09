@@ -496,15 +496,16 @@ class ChatPromptMixin:
         # 4) 解析可见图片（直传或 data URI）；解析失败视为不可见（渲染为已过期，保持稳定）
         vis = [c for c in cands if c["visible"]]
         # Gemini 原生协议不接受任意 http 图片地址（fileData 只认官方 Files API），必须转 base64
-        _profile_protocol = str(
-            (config.get_profile(self.get_active_profile()) or {}).get("protocol") or ""
-        ).lower()
-        resolved = await image_cache.resolve_urls_keep_order(
-            [c["url"] for c in vis], force_base64=(_profile_protocol == "gemini")
+        _image_profile = dict(config.get_profile(self.get_active_profile()) or {})
+        _profile_protocol = str(_image_profile.get("protocol") or "").lower()
+        _image_profile["force_base64"] = _profile_protocol == "gemini"
+        media_parts, media_meta = await image_cache.resolve_chat_media(
+            [c["url"] for c in vis], profile=_image_profile,
         )
-        for c, r in zip(vis, resolved):
-            c["resolved"] = r
-            if not r:
+        for c in vis:
+            c["parts"] = media_parts.get(c["url"]) or []
+            c["gif_meta"] = media_meta.get(c["url"]) or {}
+            if not c["parts"]:
                 c["visible"] = False
 
         # 5) 显示编号：按上下文顺序从 1 起；同一 URL 复用编号，只注入一次
@@ -555,10 +556,18 @@ class ChatPromptMixin:
             ]
             if extras:
                 new_text = f"{new_text} {' '.join(extras)}".strip()
-            parts = [
-                {"type": "image_url", "image_url": {"url": c["resolved"]}}
-                for c in lst if c["visible"] and not c["dup"]
-            ]
+            parts: List[Dict[str, Any]] = []
+            gif_notes: List[str] = []
+            for c in lst:
+                if not c["visible"] or c["dup"]:
+                    continue
+                parts.extend(c["parts"])
+                if c["gif_meta"]:
+                    note = image_cache.format_gif_note(c["num"], c["gif_meta"])
+                    if note:
+                        gif_notes.append(note)
+            if gif_notes:
+                new_text = (new_text + "\n" + "\n".join(gif_notes)).strip()
             if parts:
                 msg["content"] = [{"type": "text", "text": new_text or "[图片]"}] + parts
             else:

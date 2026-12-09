@@ -223,6 +223,48 @@ class ImageFormatRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retried, "前文 [图片1]")
 
 
+class VideoFallbackTests(unittest.IsolatedAsyncioTestCase):
+    async def test_video_400_is_replaced_by_sheet_in_place(self):
+        package = of.__package__
+        tools = types.ModuleType(f"{package}.llm_tool_plugins")
+        tools.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
+        tools.moss_generate = types.SimpleNamespace()
+        self.enterContext(patch.dict(sys.modules, {
+            tools.__name__: tools,
+            f"{package}.config": types.SimpleNamespace(config=types.SimpleNamespace()),
+        }))
+        self.image_cache = importlib.import_module(f"{package}.image_cache")
+        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator.init(["test"], {"model": "MiniMax-M4", "enable_stream": True})
+        generator.__dict__.pop("_completion_kwargs", None)  # 清除前序单例测试遗留的实例 mock
+        video = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YQ==", "fps": 2}}
+        prompt = [{"role": "user", "content": [{"type": "text", "text": "[图片1]"}, video]}]
+        sheet = {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,Yg=="}}
+        fallback_messages = [{"role": "user", "content": [prompt[0]["content"][0], sheet]}]
+        fallback = AsyncMock(return_value=(fallback_messages, True))
+        self.enterContext(patch.object(self.image_cache, "fallback_videos_to_sheets", fallback))
+        requests = []
+
+        async def stream_api(kwargs):
+            requests.append(kwargs["messages"])
+            if len(requests) == 1:
+                raise RuntimeError("HTTP 400: video_url is unsupported")
+            yield chunk(content="看到了")
+
+        async def complete_api(kwargs):
+            requests.append(kwargs["messages"])
+            return {"choices": [{"message": {"content": "看到了"}}]}
+
+        generator._stream_iter_openai = stream_api
+        generator._request_openai_compatible = complete_api
+        reply, success, _, _ = await generator.stream_response(prompt)
+        self.assertTrue(success, reply)
+        self.assertEqual(reply, "看到了")
+        fallback.assert_awaited_once()
+        self.assertEqual(requests[1][0]["content"][1], sheet)
+        self.assertEqual(prompt[0]["content"][1], video)
+
+
 class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
     review_error = "流式响应错误 HTTP data_inspection_failed: Output data may contain inappropriate content."
 

@@ -960,6 +960,7 @@ class TextGenerator(Singleton["TextGenerator"]):
         entries: List[Dict[str, Any]],
         img_index: int,
         multimodal_enabled: bool = True,
+        profile: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], int, Dict[int, str]]:
         """把一个打断点取空的全部邮箱 entries 合并为一条 user 消息：各行 [HH:MM] sender: 正文
         按到达顺序换行拼接；[图片N] 从 img_index 起对整批连续续编，image 部件按行顺序追加
@@ -988,13 +989,32 @@ class TextGenerator(Singleton["TextGenerator"]):
         message: Dict[str, Any] = {"role": "user", "content": text}
         if all_images and multimodal_enabled:
             from . import image_cache
+            media_profile = dict(profile or {})
+            media_profile.setdefault("model", (getattr(self, "config", {}) or {}).get("model", ""))
+            media_profile.setdefault("protocol", str(getattr(self, "protocol", "") or ""))
             # Gemini 原生协议只认 inlineData，必须 base64（http 地址会被上游 400）
-            _force_b64 = str(getattr(self, "protocol", "") or "").lower() == "gemini"
-            resolved = await image_cache.resolve_urls(all_images, force_base64=_force_b64)
-            if resolved:
-                message["content"] = [{"type": "text", "text": text}] + [
-                    {"type": "image_url", "image_url": {"url": url}} for url in resolved
-                ]
+            media_profile["force_base64"] = str(media_profile.get("protocol") or "").lower() == "gemini"
+            resolved, media_meta = await image_cache.resolve_chat_media(all_images, profile=media_profile)
+            parts: List[Dict[str, Any]] = []
+            seen = set()
+            for url in all_images:
+                if url in seen:
+                    continue
+                seen.add(url)
+                parts.extend(resolved.get(url) or [])
+            notes = []
+            noted_urls = set()
+            for number, url in sorted(numbered.items()):
+                if url in noted_urls or not media_meta.get(url):
+                    continue
+                noted_urls.add(url)
+                note = image_cache.format_gif_note(number, media_meta[url])
+                if note:
+                    notes.append(note)
+            if notes:
+                text = (text + "\n" + "\n".join(notes)).strip()
+            if parts:
+                message["content"] = [{"type": "text", "text": text}] + parts
         return message, img_index, numbered
 
     def switch_profile(self, profile_name: str, profile: Dict[str, Any]) -> str:
@@ -1223,7 +1243,7 @@ class TextGenerator(Singleton["TextGenerator"]):
                         if isinstance(item, dict):
                             if item.get("type") == "text":
                                 text_parts.append(item.get("text", ""))
-                            elif item.get("type") == "image_url":
+                            elif item.get("type") in {"image_url", "video_url"}:
                                 has_image = True
                     if has_image:
                         msg["content"] = "\n".join(text_parts) if text_parts else "[图片已省略]"
@@ -1998,6 +2018,7 @@ class TextGenerator(Singleton["TextGenerator"]):
         _force_draw_request = (type == "chat" and _draw_mode == "force" and _has_draw_request)
 
         _image_format_retried = False  # 上游拒绝图片格式时，仅原位转换重试一次
+        _video_fallback_used = False  # provider 400 拒绝 video_url 时，原位换成同帧拼图一次
         _image_stripped = False  # 工具调用后续轮是否已剥离图片
         _bad_images_logged = False  # 跳过黑名单图片的日志只打一次（每轮都会过滤）
         _single_stripped_url: Optional[str] = None  # 本次请求只剥了一张图时的候选坏图，成功即登记
@@ -2094,7 +2115,9 @@ class TextGenerator(Singleton["TextGenerator"]):
             multimodal_enabled = bool(getattr(plugin_config, "MULTIMODAL_ENABLE", True)) if plugin_config else True
             # 整批合并为一条 user 消息；图片编号从当前 messages 最大 [图片N] 续编，并入可见图片表
             img_index = _next_image_index(messages)
-            batch_msg, img_index, numbered = await self._build_loop_batch_message(entries, img_index, multimodal_enabled)
+            batch_msg, img_index, numbered = await self._build_loop_batch_message(
+                entries, img_index, multimodal_enabled, profile=request_profile,
+            )
             messages.append(batch_msg)
             if numbered:
                 visible = dict(self._visible_images)
@@ -2866,6 +2889,21 @@ class TextGenerator(Singleton["TextGenerator"]):
                     # ④ 阶梯用尽：按失败上报（不重试、不清理上下文；matcher 会发一张表情兜底）
                     _content_review_blocked = True
                     logger.warning(f"内容审查拦截未化解，按失败上报（群里发表情兜底）: {str(e)[:200]}")
+                # provider 不支持 M4 video_url（常见于第三方 OpenAI 兼容中转）：同一原 GIF 的
+                # 采样帧改成确定性拼图原位重试；工具链保持不变，不重放已执行工具。
+                if (
+                    not _video_fallback_used
+                    and not _content_review_blocked
+                    and not _round_fx["text"]
+                    and ("http 400" in err_text or "status code: 400" in err_text or "bad request" in err_text)
+                ):
+                    from . import image_cache
+                    _fallback_messages, _video_fallback_changed = await image_cache.fallback_videos_to_sheets(messages)
+                    if _video_fallback_changed:
+                        messages[:] = _fallback_messages
+                        _video_fallback_used = True
+                        logger.warning("provider 拒绝视频输入，已将 GIF 原位替换为时序拼图并重试")
+                        continue
                 # provider 拒绝图片格式时先原位转换一次；转换不成或拉图失败时，剥掉图片重试本轮。
                 # 只剥一次；本轮已流出文字/执行过工具时不剥，避免重复发送或重复副作用。
                 if (
