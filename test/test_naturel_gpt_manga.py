@@ -119,6 +119,20 @@ class MangaReplyTests(unittest.IsolatedAsyncioTestCase):
             call.assert_not_awaited()
             self.assertIn("参考图", send.await_args.args[1])
 
+    async def test_direct_draw_binds_session_and_restores_caller(self):
+        self.generator._current_chat_key = "group_2"
+        captured = []
+
+        async def dispatch(*args):
+            captured.append(self.generator._current_chat_key)
+
+        with patch.object(self.external, "_dispatch", dispatch):
+            await self.external._submit_direct_task(
+                "moss", "cat", [], {}, "group_1", "1:1", "task",
+            )
+        self.assertEqual(captured, ["group_1"])
+        self.assertEqual(self.generator._current_chat_key, "group_2")
+
     def test_images_with_common_header_are_not_duplicates(self):
         import base64
         images = [b"x" * 1600 + suffix for suffix in (b"A", b"B", b"A")]

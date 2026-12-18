@@ -41,7 +41,7 @@ of = load_openai_func()
 
 
 def make_generator(timeout: float = 180.0):
-    tg = of.TextGenerator.__new__(of.TextGenerator)
+    tg = object.__new__(of.TextGenerator)
     tg._completion_kwargs = lambda *a, **k: {"timeout": timeout, "model": "test"}
     return tg
 
@@ -64,6 +64,61 @@ def scripted_stream(schedule):
             await asyncio.sleep(delay)
             yield item
     return gen
+
+
+class ProviderHeaderTests(unittest.IsolatedAsyncioTestCase):
+    base = "https://API.CommandCode.ai:443/provider/v1"
+
+    def test_exact_hosts_and_fallback_session(self):
+        token = of._CURRENT_CHAT_KEY.set("")
+        self.addCleanup(of._CURRENT_CHAT_KEY.reset, token)
+        headers = of._build_provider_headers(self.base)
+        self.assertEqual(headers, of._build_provider_headers(self.base))
+        self.assertRegex(headers["CommandCode-Session-Id"], r"^atri-[a-f0-9]{32}$")
+        self.assertNotIn("x-opencode-session", headers)
+        for base in ("https://notcommandcode.ai", "https://opencode.ai.example",
+                     "https://commandcode.ai@example.com/opencode.ai", "https://[", ""):
+            self.assertEqual(of._build_provider_headers(base), {"User-Agent": of._USER_AGENT})
+
+    async def test_concurrent_chats_stream_nonstream_and_native(self):
+        import httpx
+
+        requests = []
+        client = httpx.AsyncClient
+
+        def handle(request):
+            requests.append((of._CURRENT_CHAT_KEY.get(), request))
+            if request.url.path.endswith("/messages"):
+                return httpx.Response(200, json={"content": [{"type": "text", "text": "ok"}]})
+            if json.loads(request.content).get("stream"):
+                return httpx.Response(200, text="data: [DONE]\n\n")
+            return httpx.Response(200, json={})
+
+        async def conversation(key):
+            tg = make_generator()
+            tg._current_chat_key = key
+            await asyncio.sleep(0)
+            args = {"base_url": self.base, "api_key": "test", "model": "test",
+                    "messages": [{"role": "user", "content": "test"}]}
+            await tg._request_openai_compatible(args)
+            async for _ in tg._stream_iter_openai(args):
+                pass
+            await tg._request_anthropic(args)
+            go = of._build_provider_headers("https://opencode.ai/zen/go/v1")
+            self.assertNotIn("CommandCode-Session-Id", go)
+            return go["x-opencode-session"]
+
+        with patch.object(httpx, "AsyncClient", side_effect=lambda **kw: client(
+                transport=httpx.MockTransport(handle), **kw)):
+            keys = ("group_123", "private_123")
+            ids = dict(zip(keys, await asyncio.gather(*(conversation(key) for key in keys))))
+        self.assertNotEqual(*ids.values())
+        self.assertEqual(len(requests), 6)
+        for key, request in requests:
+            self.assertEqual(request.headers["CommandCode-Session-Id"], ids[key])
+            self.assertNotIn("x-opencode-session", request.headers)
+            self.assertNotIn(key, ids[key])
+            self.assertEqual(request.headers["User-Agent"], of._USER_AGENT)
 
 
 class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
@@ -166,7 +221,7 @@ class ImageFormatRetryTests(unittest.IsolatedAsyncioTestCase):
             self.gif = "data:image/gif;base64," + base64.b64encode(image.getvalue()).decode("ascii")
 
     async def request_with_image_error(self, image_url, failures=1, stream=False):
-        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator = object.__new__(of.TextGenerator)
         generator.init(["test"], {"model": "test", "enable_stream": stream})
         prompt = [
             {"role": "user", "content": [
@@ -243,7 +298,7 @@ class VideoFallbackTests(unittest.IsolatedAsyncioTestCase):
             f"{package}.config": types.SimpleNamespace(config=types.SimpleNamespace()),
         }))
         self.image_cache = importlib.import_module(f"{package}.image_cache")
-        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator = object.__new__(of.TextGenerator)
         generator.init(["test"], {"model": "MiniMax-M4", "enable_stream": True})
         generator.__dict__.pop("_completion_kwargs", None)  # 清除前序单例测试遗留的实例 mock
         video = {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YQ==", "fps": 2}}
@@ -296,7 +351,7 @@ class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
         ))
 
     def make_generator(self):
-        generator = of.TextGenerator.__new__(of.TextGenerator)
+        generator = object.__new__(of.TextGenerator)
         generator.init(["test"], {"model": "main", "model_mini": "mini", "enable_stream": True})
         return generator
 

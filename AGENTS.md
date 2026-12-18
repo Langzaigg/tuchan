@@ -128,7 +128,7 @@ data/                                         # 运行数据，勿直接编辑�
 
 ## 协议适配
 
-- 默认 OpenAI 兼容 `/chat/completions`。请求头保留自定义 User-Agent 和既有 provider 专用头逻辑。
+- 默认 OpenAI 兼容 `/chat/completions`。保留自定义 User-Agent，按目标主机分别为 Command Code 和 OpenCode 发送 `CommandCode-Session-Id` 和 `x-opencode-session`。同一会话的工具、重试和后台请求沿用同一 ID。
 - **Anthropic**：`anthropic_func.py` 保持对上层 OpenAI 同构。开头系统指令提升顶层，轮次资料转为原位 `[系统补充]` user 块；tool_result 位于合并 user 开头。无签名的 reasoning 不回传，adaptive thinking 签名必须置于 assistant content 最前。缓存断点逐块设置；usage 合并 fresh/cache creation/cache read。
 - **Gemini**：`gemini_func.py` 使用原生 generateContent/streamGenerateContent。system 合并到 `systemInstruction`，tool 响应带函数名，图片强制 inline base64，schema 清洗不支持字段。`thought: true` 只转 reasoning，不进正文；`thoughtSignature` 必须在工具轮回传。maxOutputTokens 为思考留余量。
 - 不要仅凭供应商历史横评修改协议；以当前代码、配置和可复现测试为准。

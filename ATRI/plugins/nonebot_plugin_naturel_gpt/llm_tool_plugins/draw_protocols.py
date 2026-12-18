@@ -235,6 +235,7 @@ async def call_generate(
     size: Optional[str] = None,
     timeout: float = 600.0,
     extra: Optional[Dict[str, Any]] = None,
+    provider_headers: Optional[Dict[str, str]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """调一次出图，返回 (图片列表, 原始响应)。
 
@@ -244,6 +245,7 @@ async def call_generate(
     path = "/v1/images/generations" if protocol == PROTOCOL_IMAGES else "/v1/chat/completions"
     url = base_url.rstrip("/") + path
     headers = {
+        **(provider_headers or {}),
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
         "Accept": "application/json",

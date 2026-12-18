@@ -179,7 +179,7 @@ _VISIBLE_IMAGES: ContextVar[Optional[Dict[int, str]]] = ContextVar("naturel_gpt_
 _CURRENT_VISION_CONFIG: ContextVar[Optional[Dict[str, Any]]] = ContextVar("naturel_gpt_current_vision_config", default=None)
 
 # 进程级兜底会话 ID：chat_key 不可用时（如启动期健康检查）保持本进程内稳定
-_OPENCODE_FALLBACK_SESSION = uuid.uuid4().hex
+_PROVIDER_FALLBACK_SESSION = uuid.uuid4().hex
 
 _USER_AGENT = "ATRI-NaturelGPT/1.0 (QQ chatbot)"
 
@@ -190,24 +190,26 @@ def _build_provider_headers(base_url: str) -> Dict[str, str]:
     1) **恒定带自定义 User-Agent**：httpx 默认 UA（`python-httpx/x.y`）会被部分网关的 WAF
        直接 403 —— 实测 `api.commandcode.ai`（Cloudflare）返回 `error code: 1010`，
        换成任意自定义 UA 即放行。对标准 OpenAI-compatible 接口无副作用。
-    2) **opencode.ai（Console Go）** 额外要求每个对话带稳定 `x-opencode-session` 头
-       （https://opencode.ai/docs/go/）：会话 ID 由 chat_key 确定性派生（md5），
-       同一群聊跨重启稳定，利于服务端路由与提示缓存；无 chat_key 用进程级 uuid 兜底。
-       其他 provider 不加这个头（当前生产配置已不再使用 opencode，逻辑保留备用）。
+    2) Command Code 和 OpenCode Go 使用各自的会话头。沿用 OpenCode 原有的
+       chat_key 派生方式，跨工具轮、重试和重启保持稳定，无会话任务用进程级 UUID。
     """
     headers: Dict[str, str] = {"User-Agent": _USER_AGENT}
     try:
-        host = urlsplit(base_url).netloc.lower()
-    except Exception:
+        host = (urlsplit(base_url or "").hostname or "").rstrip(".")
+    except ValueError:
         return headers
-    if "opencode.ai" not in host:
+    if host == "commandcode.ai" or host.endswith(".commandcode.ai"):
+        session_header = "CommandCode-Session-Id"
+    elif host == "opencode.ai" or host.endswith(".opencode.ai"):
+        session_header = "x-opencode-session"
+    else:
         return headers
     chat_key = _CURRENT_CHAT_KEY.get()
     if chat_key:
         session_id = hashlib.md5(chat_key.encode("utf-8")).hexdigest()[:24]
     else:
-        session_id = _OPENCODE_FALLBACK_SESSION
-    headers["x-opencode-session"] = f"atri-{session_id}"
+        session_id = _PROVIDER_FALLBACK_SESSION
+    headers[session_header] = f"atri-{session_id}"
     return headers
 
 

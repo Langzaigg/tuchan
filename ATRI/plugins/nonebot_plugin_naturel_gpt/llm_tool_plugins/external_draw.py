@@ -508,10 +508,13 @@ async def _run_external(
 
     started = time.time()
     try:
+        from ..openai_func import _build_provider_headers
+
         items, resp = await proto.call_generate(
             protocol=protocol, base_url=base_url, api_key=api_key, model=model,
             prompt=idea, images=uris or None, size=size,
             timeout=float(endpoint.get("timeout") or 600),
+            provider_headers=_build_provider_headers(base_url) if protocol == proto.PROTOCOL_CHAT else None,
         )
     except Exception as e:
         log["error"] = f"{e.__class__.__name__}: {e}"
@@ -780,6 +783,10 @@ async def _submit_direct_task(
     aspect: str,
     task_id: str,
 ) -> None:
+    # 指令不经过主聊天入口。将会话绑定到当前后台任务，供 MOSS 润色和聊天协议画图使用。
+    from ..openai_func import _CURRENT_CHAT_KEY
+
+    token = _CURRENT_CHAT_KEY.set(chat_key)
     try:
         # 指令路径：参考图直接用消息里的 URL，编号表按顺序伪造
         table = {i: url for i, url in enumerate(ref_urls[:_MAX_REFS], 1) if url}
@@ -791,3 +798,5 @@ async def _submit_direct_task(
     except Exception as e:
         logger.exception(f"[外部画图] 指令画图失败 {task_id}")
         await _send_text(send_ctx, f"{model_key} 出图失败：{e.__class__.__name__}，稍后再试。")
+    finally:
+        _CURRENT_CHAT_KEY.reset(token)
