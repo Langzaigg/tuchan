@@ -150,7 +150,7 @@ class ChatSummaryMixin:
             return
 
         SEARCH_TOOLS = {"tavily_search", "browse_url"}  # bocha 已改为 tavily 内部 fallback，不再产生独立工具结果
-        IGNORED_TOOLS = {"generate_anima_image", "generate_moss_image"}  # 工具结果不进历史；调用本身转为 [作画记录] 轻量留痕（见下）
+        IGNORED_TOOLS = {"generate_anima_image", "generate_external_image"}  # 工具结果不进历史；调用本身转为 [作画记录] 轻量留痕（见下）
 
         search_entries: List[Dict[str, Any]] = []
         other_entries: List[Dict[str, Any]] = []
@@ -216,8 +216,7 @@ class ChatSummaryMixin:
         if draw_descs:
             draw_line = (
                 f"[作画记录] 以上作画任务已完成并发送，画面内容：{'；'.join(draw_descs)}。"
-                "该记录仅表示上述任务已完成；之后任何新的作画请求（含修改/重画/再画一张）"
-                "都必须重新调用对应的画图工具。"
+                "该记录仅表示上述任务已完成；之后任何新的作画请求都必须重新调用对应的画图工具。"
             )
 
         def _raw_part(entries: List[Dict[str, Any]], sep: str = "; ") -> str:

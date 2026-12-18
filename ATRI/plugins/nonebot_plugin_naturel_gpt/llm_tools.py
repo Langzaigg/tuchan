@@ -41,15 +41,14 @@ def get_tool_schemas(config, chat_key: str = "") -> List[Dict[str, Any]]:
             if model_schema:
                 schemas.append(model_schema)
                 continue
-        # MOSS 常驻暴露，按会话模式选用对应的调用说明。
-        # 本群 `rg moss off` 后不再暴露，只剩 rg moss <描述> 指令通道。
-        if name == "generate_moss_image" and chat_key:
-            from .llm_tool_plugins import anima_generate, moss_generate
-            if not moss_generate.get_moss_enabled(chat_key):
+        # 外部画图：按本群白名单生成 schema（只列出该群开通的模型）。
+        # 旧的 generate_moss_image 入口已下线，MOSS 并入这里（model=moss）。
+        if name == "generate_external_image" and chat_key:
+            from .llm_tool_plugins import external_draw
+            if not external_draw.list_models_for(chat_key):
                 continue
-            if anima_generate.get_manga_mode(chat_key):
-                schemas.append(moss_generate.get_manga_tool_schema())
-                continue
+            schemas.append(external_draw.get_chat_schema(chat_key))
+            continue
         schemas.append(schema)
     return schemas
 

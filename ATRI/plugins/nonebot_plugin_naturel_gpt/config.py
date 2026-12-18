@@ -345,6 +345,15 @@ class Config(BaseModel, extra=Extra.ignore):
     MOSS_ENABLE: bool
     """MOSS 画图（上游独立接口 /moss/*）：用户明确说用 moss 画图时，由摘要模型独立撰写提示词后出图"""
 
+    EXTERNAL_DRAW_ENABLE: bool
+    """外部画图总开关：为 false 时 generate_external_image 工具不注册、rg xdraw 指令回绝"""
+    EXTERNAL_DRAW_ENDPOINTS: Dict[str, Dict[str, Any]]
+    """外部画图端点表，键是模型别名（seed / nb3 / nb3c ...）。
+    每个端点：protocol（images=Seedream 走 /v1/images/generations；chat=Nano Banana 走 /v1/chat/completions）、
+    base_url、api_key、model、size（仅 images 协议）、timeout、aliases（额外别名列表）。"""
+    EXTERNAL_DRAW_WHITELIST: Dict[str, List[str]]
+    """外部画图白名单：群号 → 该群可用的模型别名列表，包含 moss。"""
+
     MANGA_IDLE_MINUTES: int
     """漫画模式下多少分钟未画图触发自动画图"""
     MANGA_IDLE_ROUNDS: int
@@ -469,6 +478,12 @@ CONFIG_TEMPLATE = {
     'COMFYUI_ENABLED': False,
     'ANIMA_CHARACTERS_ENABLE': True,  # 人设库带出（上游 /anima/characters，只读；与 COMFYUI_BASE_URL 同一服务）
     'MOSS_ENABLE': True,  # MOSS 画图（上游 /moss/*；用户明确说用 moss 画时才触发，提示词由摘要模型撰写）
+
+    # 外部画图：按模型名分流。seed 走 /v1/images/generations（参考图用 image 数组），
+    # nb3 / nb3c 走 /v1/chat/completions（参考图用 image_url 数组）。
+    'EXTERNAL_DRAW_ENABLE': False,
+    'EXTERNAL_DRAW_ENDPOINTS': {},
+    'EXTERNAL_DRAW_WHITELIST': {},
 
     'MANGA_IDLE_MINUTES': 5,
     'MANGA_IDLE_ROUNDS': 5,

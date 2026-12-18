@@ -67,10 +67,19 @@ def scripted_stream(schedule):
 
 
 class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    def test_timeout_diagnostic_omits_credentials(self):
+        diag = of._first_token_diag(
+            {"proxy": "http://user:private@localhost:1234"},
+            {"url": "https://user:private@example.test/private?key=private"},
+            time.monotonic(),
+        )
+        self.assertIn("host=example.test", diag)
+        self.assertNotIn("private", diag)
+
     async def test_first_token_timeout(self):
         """首 token 30s（测试时缩到 0.2s）无任何 chunk → FirstTokenTimeoutError。"""
         tg = make_generator()
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([(1.0, chunk(content="晚"))])()
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([(1.0, chunk(content="晚"))])()
         with patch.object(of, "FIRST_TOKEN_TIMEOUT_SECONDS", 0.2):
             t0 = time.monotonic()
             with self.assertRaises(of.FirstTokenTimeoutError):
@@ -80,7 +89,7 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_think_phase_timeout(self):
         """只有 reasoning 没有正文，累计超过 profile timeout → ThinkPhaseTimeoutError。"""
         tg = make_generator(timeout=0.4)
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([
             (0.0, chunk(reasoning="想")),
             (0.6, chunk(reasoning="还在想")),
             (0.6, chunk(content="晚")),
@@ -91,7 +100,7 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_content_start_stops_the_clock(self):
         """正文开始输出后停表：后续流再慢也不计超时，正常完成。"""
         tg = make_generator(timeout=0.5)
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([
             (0.0, chunk(reasoning="想")),
             (0.3, chunk(content="第一句")),   # 0.3s 正文开始，停表
             (0.8, chunk(content="，第二句")),  # 已超 0.5s 保底，但不应超时
@@ -105,7 +114,7 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
         tg = make_generator(timeout=0.5)
         tc = [{"index": 0, "id": "call_1", "type": "function",
                "function": {"name": "f", "arguments": "{}"}}]
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([
             (0.0, chunk(reasoning="想")),
             (0.3, chunk(tool_calls=tc)),
             (0.8, chunk(tool_calls=tc)),
@@ -117,7 +126,7 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_normal_fast_stream(self):
         """正常快速流式：不触发任何超时，内容完整。"""
         tg = make_generator()
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([
             (0.0, chunk(content="你")),
             (0.05, chunk(content="好")),
         ])()
@@ -127,7 +136,7 @@ class StreamTimeoutTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_token_retry_budget_override(self):
         """重试时经 request_state 放宽首 token 预算：默认预算会超时，放宽后成功。"""
         tg = make_generator()
-        tg._stream_iter_openai = lambda kwargs: scripted_stream([
+        tg._stream_iter_openai = lambda kwargs, sink=None: scripted_stream([
             (0.4, chunk(content="来了")),
         ])()
         with patch.object(of, "FIRST_TOKEN_TIMEOUT_SECONDS", 0.2):
@@ -145,7 +154,7 @@ class ImageFormatRetryTests(unittest.IsolatedAsyncioTestCase):
         package = of.__package__
         tools = types.ModuleType(f"{package}.llm_tool_plugins")
         tools.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
-        tools.moss_generate = types.SimpleNamespace()
+        tools.external_draw = types.SimpleNamespace(is_enabled=lambda: False)
         self.enterContext(patch.dict(sys.modules, {
             tools.__name__: tools,
             f"{package}.config": types.SimpleNamespace(config=types.SimpleNamespace()),
@@ -179,7 +188,7 @@ class ImageFormatRetryTests(unittest.IsolatedAsyncioTestCase):
             if len(requests) <= failures:
                 raise RuntimeError(f"HTTP 400: {error}")
 
-        async def stream_api(kwargs):
+        async def stream_api(kwargs, sink=None):
             record_request(kwargs)
             yield chunk(content="继续聊。")
 
@@ -228,7 +237,7 @@ class VideoFallbackTests(unittest.IsolatedAsyncioTestCase):
         package = of.__package__
         tools = types.ModuleType(f"{package}.llm_tool_plugins")
         tools.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
-        tools.moss_generate = types.SimpleNamespace()
+        tools.external_draw = types.SimpleNamespace(is_enabled=lambda: False)
         self.enterContext(patch.dict(sys.modules, {
             tools.__name__: tools,
             f"{package}.config": types.SimpleNamespace(config=types.SimpleNamespace()),
@@ -245,7 +254,7 @@ class VideoFallbackTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(self.image_cache, "fallback_videos_to_sheets", fallback))
         requests = []
 
-        async def stream_api(kwargs):
+        async def stream_api(kwargs, sink=None):
             requests.append(kwargs["messages"])
             if len(requests) == 1:
                 raise RuntimeError("HTTP 400: video_url is unsupported")
@@ -272,7 +281,7 @@ class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
         package = of.__package__
         plugins = types.ModuleType(f"{package}.llm_tool_plugins")
         plugins.anima_generate = types.SimpleNamespace(current_send_context=lambda: {})
-        plugins.moss_generate = types.SimpleNamespace()
+        plugins.external_draw = types.SimpleNamespace(is_enabled=lambda: False)
         image_cache = types.ModuleType(f"{package}.image_cache")
         image_cache.is_provider_image_failed = lambda _url: False
         stats = types.ModuleType(f"{package}.stats")
@@ -320,7 +329,7 @@ class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
         ]
         requests = []
 
-        async def stream_api(kwargs):
+        async def stream_api(kwargs, sink=None):
             self.record(requests, kwargs, True)
             raise RuntimeError(self.review_error)
             yield
@@ -346,7 +355,7 @@ class ContentReviewRetryTests(unittest.IsolatedAsyncioTestCase):
         streamed_text = []
         review_raised = False
 
-        async def stream_api(kwargs):
+        async def stream_api(kwargs, sink=None):
             self.record(requests, kwargs, True)
             if kwargs["model"] == "main":
                 yield chunk(tool_calls=[{

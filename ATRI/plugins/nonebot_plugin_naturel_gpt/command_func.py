@@ -502,7 +502,7 @@ def _(option_dict, param_dict, chat:Chat, chat_presets_dict:dict, user_id:str=''
             f"  rg draw <模型名>  切换画图模型\n"
             f"  rg draw <json字符串>  根据 JSON 创建绘图任务\n"
             f"  rg draw-XXXXXX  查询绘图提示词\n"
-            f"  rg moss <画面描述>  用 MOSS 画一张（独立通道，擅长画面内文字/分格）\n"
+            f"  rg xdraw moss <画面描述>  用 MOSS 画一张（可附图，首图作为编辑源图）\n"
             f"可用模型: {models_desc}"
         )}
 
@@ -965,8 +965,7 @@ def _(option_dict, param_dict, chat:Chat, chat_presets_dict:dict, user_id:str=''
   rg draw <json>       根据JSON创建绘图任务
   rg draw-XXXXXX       查询绘图提示词
   rg manga [on|off|画风] 漫画模式
-  rg moss <画面描述>   用 MOSS 画一张（可附参考图；擅长画面内文字/分格）
-  rg moss on|off       开启/关闭聊天里的 MOSS 触发（关闭后只能用指令提交）
+  rg xdraw moss <画面描述>   用 MOSS 画一张（可附参考图，首图作为编辑源图）
 
 【其他】
   rg model [配置名] [强度]  查看/切换LLM配置；强度=low/medium/high/max，default=不发思考参数，auto=跟随配置

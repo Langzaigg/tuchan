@@ -63,7 +63,7 @@ data/                                         # 运行数据，勿直接编辑�
 - `TextGenerator.stream_response()` 返回 `(text, success, tool_messages, reasoning_content)`；入口浅拷贝 prompt，循环内用 dict 替换，调用方保留请求前快照。
 - 工具使用原生 Tool Calling；旧文本协议、Extension/PresetHub 已移除。每个工具文件提供 schema 与 `run(args, config)`。
 - 工具轮受 `LLM_MAX_TOOL_ROUNDS`、`LLM_MAX_TOTAL_TOOL_CALLS`、`TOOL_CONTEXT_TOKEN_BUDGET`、`LLM_TOOL_LOOP_MAX_SECONDS` 限制；remember-only 轮不占普通轮数。
-- 超限进入终端阶段：只允许 `generate_anima_image`、`generate_moss_image`、`remember` 的单次终端调用，然后无工具收尾。保留完整 tools 数组以稳定缓存。
+- 超限进入终端阶段：只允许 `generate_anima_image`、`generate_external_image`、`remember` 的单次终端调用，然后无工具收尾。保留完整 tools 数组以稳定缓存。
 - **assistant(tool_calls) 与其全部 tool 响应之间不得插入其他消息**。被过滤的调用也必须补“未执行”占位 tool 响应；搜索超限提示放在整批 tool 响应之后。
 - 工具附图只认 `into_context: True`，在全部 tool 响应后合并为一条 user 消息；多模态关闭时跳过，并登记到 `_visible_images`。
 - `force` 画图提示只在 `type="chat"` 注入；摘要/印象不得继承会话的画图状态。
@@ -139,9 +139,15 @@ data/                                         # 运行数据，勿直接编辑�
 - `browse_url` 按短链、SSR、Playwright、正文抽取等既有链路降级。小红书桌面/移动页面使用各自 UA，保留 `xsec_token`；配图经 `into_context` 注入，视频字幕失败不影响正文。
 - AnimeTrace、vision 都按可见编号取图。`anima_reverse_tag` 反推工具已暂时停用（`llm_tool_plugins/__init__.py` 注释掉注册，恢复时取消注释即可）。反推的使用指引只写在该工具自身的 schema description 里，S1/AGENTS 等外部文案一律不提反推，启停完全由注册开关控制。
 - **Anima**：启动动态拉取工作流和知识，`rg draw` 管理模式；任务编号必须告知，预计时间只顺带提及。漫画模式可使用 mini 模型空闲补画。
-- **MOSS**：主模型只提供成品 `idea` 和参考/改图编号，`model_mini` 独立生成 Layout/tag 并提交。工具常驻暴露，群内开关和 `rg moss` 指令见 matcher。
-- MOSS 参考图在任何 await 前快照编号，按任务独立落盘。改图走 VAE，固定 `edit_denoise=0.70`、步数至少 6；不要用 1.0，也不要靠放大分辨率解决文字问题。
+- **MOSS**：主模型只提供成品 `idea` 和参考/改图编号，`model_mini` 独立生成 Layout/tag 并提交。外部画图开启后 MOSS 并入 `generate_external_image`（`model=moss`），旧 `generate_moss_image` 入口不再暴露。
+- MOSS 在任何 await 前快照图片编号，按任务独立落盘。`rg xdraw moss` 附图默认用 chinoll 编辑首图，聊天工具可用 vision 重新构图。普通生成和参考图默认 4 步、CFG 1。独立的 VAE 底图重绘固定 `edit_denoise=0.70`、至少 6 步，底图尺寸只做 16 对齐。
 - MOSS 提示词描述成品而非改动方案；只承诺足够大的关键文字，小字不转写为 elements。漫画分格和气泡按右到左、上到下。画幅由系统固定，改图只做 16 对齐。
+- **外部画图**（`external_draw.py` + `draw_protocols.py`）：按用户点名的模型分流，**MOSS 也受同一套群白名单管**。
+  - `seed`（Seedream）走 `/v1/images/generations`，参考图用 **`image` 数组**。走 `/v1/images/edits` + multipart 时中转站不映射 image 参数，返回 200 但 `usage.input_images == 0`（参考图静默丢失、构图被重绘）。
+  - `nb3` / `nb3c`（Nano Banana）走 `/v1/chat/completions`，参考图用 `image_url` 数组；该端点**忽略所有分辨率参数**（`size`/`image_config`/`generation_config` 都不生效），只能靠提示词描述。
+  - 端点与 key 在 `EXTERNAL_DRAW_ENDPOINTS`，群授权在 `EXTERNAL_DRAW_WHITELIST`（群号 → 模型别名列表）。白名单没这个群就不暴露工具。
+  - 输入图压到 2.6M 像素 / JPEG q85：更大的 base64 会让中转站 524（**超时照样计费**）。
+  - 图片引用统一在画图边界转换：文本里 `[图片N]` 和 `图N`/`@图N`/`Picture N`/`image N` 都认，按出现顺序解析成数组并改写成位置引用（`图 K`）。位置引用按**可见图片表排序**取，不指向正在成型的数组（会自指撞图）。消息链路仍用 `[图片N]`（全局身份标识，带过期与重编号），不要改。
 - 画图工具结果不进原始历史，使用 `[作画记录]`；历史中的任务编号替换为对应工具占位符。
 
 ## 持久化、日志与指令
@@ -149,7 +155,7 @@ data/                                         # 运行数据，勿直接编辑�
 - 存档加载/保存过滤孤儿消息、工具原文、思考及内部异常；保存使用节流、串行锁和原子替换，shutdown 才用阻塞保存。
 - 请求日志位于各数据根 `logs/{chat_key}.latest.json`，排查工具循环看 `loop_messages`；失败和摘要分别写 error/summary 日志。
 - 请求最终失败通过 `error_gif.py` 发随机 gif；已被重试救回、已有半截回复或功能性指令错误不走该兜底。
-- 常用指令包括 `rg list/set/draw/manga/model/nn/mem/nolimit/stat/reset/help` 和 `rg moss`。具体语法以 `command_func.py` 与 README 为准。
+- 常用指令包括 `rg list/set/draw/manga/model/nn/mem/nolimit/stat/reset/help` 和 `rg xdraw <模型> <描述>`（含 `rg xdraw moss`）。具体语法以 `command_func.py` 与 README 为准。
 - `stats.py` 按日记录触发、token、缓存和工具计数，存档位置与当前昵称归档一致。
 
 ## 验证清单

@@ -132,17 +132,30 @@ else:
     config.COMFYUI_ENABLED = False
     save_config()
 
-# MOSS 画图：独立接口 /moss/*（不在 /anima/workflows 工作流集里），与 Anima 各工作流互不影响。
-# 拉不到 schema 时不注册工具，指令也会以「服务不可用」回绝，不影响其它功能。
-from .llm_tool_plugins import moss_generate, enable_moss_tool
+# MOSS 后端：只拉 schema/knowledge 供 external_draw 的 moss 分支使用，不再注册独立工具。
+from .llm_tool_plugins import moss_generate
 if moss_generate.is_enabled():
     _moss_ok, _moss_err = moss_generate.fetch_schema_and_knowledge_sync()
-    if _moss_ok and enable_moss_tool():
-        logger.info("MOSS 画图工具已注册（触发词：moss；提示词由摘要模型撰写）")
-    else:
-        logger.info(f"MOSS 画图不可用，跳过注册: {_moss_err or 'schema 缺失'}")
+    logger.info("MOSS 画图后端就绪（经 generate_external_image 调用）"
+                if _moss_ok else f"MOSS 画图后端不可用: {_moss_err or 'schema 缺失'}")
 else:
-    logger.info("MOSS_ENABLE=false，跳过 MOSS 画图工具")
+    logger.info("MOSS_ENABLE=false，MOSS 画图后端关闭")
+
+# 外部画图：按模型名分流到 seed / nb3c / moss（端点与群白名单在配置里）。
+# 不依赖本机服务，配置齐全即可注册；白名单为空的群不会暴露该工具。
+from .llm_tool_plugins import external_draw, enable_external_draw_tool
+if external_draw.is_enabled():
+    if enable_external_draw_tool():
+        _eps = external_draw.get_endpoints()
+        _wl = external_draw.get_whitelist()
+        logger.info(
+            f"外部画图工具已注册（模型: {', '.join(_eps.keys()) or '无'}；"
+            f"白名单群: {len(_wl)} 个）"
+        )
+    else:
+        logger.info("外部画图不可用，跳过注册")
+else:
+    logger.info("EXTERNAL_DRAW_ENABLE=false，跳过外部画图工具")
 
 # 读取 OpenAI 配置（默认 profile 由 OPENAI_PROFILES 的 default 指针决定）
 _active = config.get_default_profile_name()

@@ -30,10 +30,12 @@ class MangaReplyTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(sys.modules, modules))
         self.anima = importlib.import_module(f"{name}.llm_tool_plugins.anima_generate")
         self.moss = importlib.import_module(f"{name}.llm_tool_plugins.moss_generate")
+        self.external = importlib.import_module(f"{name}.llm_tool_plugins.external_draw")
+        self.config.EXTERNAL_DRAW_WHITELIST = {"1": ["moss"]}
         registry["generate_anima_image"] = (
             {"type": "function", "function": {"name": "generate_anima_image"}}, self.anima.run,
         )
-        registry["generate_moss_image"] = (self.moss.schema, self.moss.run)
+        registry["generate_external_image"] = (self.external.schema, self.external.run)
         self.tools = importlib.import_module(f"{name}.llm_tools")
         self.openai = importlib.import_module(f"{name}.openai_func")
         self.generator = self.openai.TextGenerator.instance
@@ -73,9 +75,103 @@ class MangaReplyTests(unittest.IsolatedAsyncioTestCase):
         rule = self.anima.MANGA_MOSS_TRIGGER_RULE
         self.assertIn(rule, self.anima.get_draw_s1_rules(True))
         self.assertIn(rule, manga_schema["description"])
-        self.assertNotIn("分格漫画、海报级排版或精确构图时也调用", manga_schema["description"])
-        self.assertIn("分格漫画、海报级排版或精确构图时也调用", regular_schema["description"])
+        self.assertEqual(manga_schema["name"], "generate_external_image")
+        self.assertNotIn(rule, regular_schema["description"])
         self.assertEqual(manga_schema["parameters"], regular_schema["parameters"])
+
+    def test_moss_modes_follow_backend_and_group_access(self):
+        def props():
+            return self.external.get_chat_schema("group_1")["function"]["parameters"]["properties"]
+
+        self.assertNotIn("reference_mode", props())
+        self.moss._moss_schema = {"parameters": {"properties": {
+            "reference_mode": {"enum": ["chinoll", "vision"]},
+        }}}
+        self.assertEqual(props()["reference_mode"]["enum"], ["chinoll", "vision"])
+        self.config.EXTERNAL_DRAW_WHITELIST = {"1": ["seed"]}
+        self.config.EXTERNAL_DRAW_ENDPOINTS = {"seed": {"protocol": "images"}}
+        self.assertNotIn("reference_mode", props())
+
+    async def test_direct_draw_uses_attached_images_when_no_numbers_are_written(self):
+        with patch.object(self.external, "_dispatch", new_callable=AsyncMock) as dispatch:
+            await self.external._submit_direct_task(
+                "moss", "大衣换成蓝色", ["one", "two"], {}, "group_1", "1:1", "task",
+            )
+            self.assertEqual(dispatch.await_args.args[2], [1, 2])
+            await self.external._submit_direct_task(
+                "seed", "换成蓝色", ["one"], {}, "group_1", "1:1", "task",
+            )
+            self.assertEqual(dispatch.await_args.args[2], [1])
+            await self.external._submit_direct_task(
+                "moss", "图2 的角色拿着图1 的杯子", ["one", "two"], {}, "group_1", "1:1", "task",
+            )
+            self.assertEqual(dispatch.await_args.args[2], [2, 1])
+
+    async def test_missing_reference_does_not_submit_paid_generation(self):
+        with patch.object(self.external, "_resolve_data_uris", AsyncMock(return_value=["second"])), \
+                patch.object(self.external, "_send_text", new_callable=AsyncMock) as send, \
+                patch.object(self.external, "_save_log"), \
+                patch.object(self.external.proto, "call_generate", new_callable=AsyncMock) as call:
+            await self.external._run_external(
+                "seed", {"base_url": "https://example.test", "api_key": "test", "model": "test"},
+                "图 1 和图 2", [1, 2], {1: "one", 2: "two"}, {}, "group_1", "task", "command",
+            )
+            call.assert_not_awaited()
+            self.assertIn("参考图", send.await_args.args[1])
+
+    def test_images_with_common_header_are_not_duplicates(self):
+        import base64
+        images = [b"x" * 1600 + suffix for suffix in (b"A", b"B", b"A")]
+        items = self.external.proto.extract_images({
+            "data": [{"b64_json": base64.b64encode(img).decode()} for img in images],
+        })
+        self.assertEqual([item["bytes"] for item in items], images[:2])
+
+    async def test_moss_caption_retry_keeps_reference_mode(self):
+        replies = [
+            Mock(status_code=400, text="invalid layout"),
+            Mock(status_code=200, json=lambda: {"images": [{"filename": "ok.png"}]}),
+        ]
+        post = AsyncMock(side_effect=replies)
+        with patch.object(self.moss.httpx, "AsyncClient") as client, \
+                patch.object(self.moss, "_send_images", AsyncMock(return_value=True)), \
+                patch.object(self.moss, "_save_log"):
+            client.return_value.__aenter__.return_value.post = post
+            await self.moss._do_generate(
+                {"nltags": "blue coat", "canvas": "single", "reference_mode": "vision"},
+                [{"path": "coat.png"}], {}, "group_1", "task",
+            )
+        self.assertEqual(post.await_count, 2)
+        for request in post.await_args_list:
+            payload = request.kwargs["json"]
+            self.assertEqual(payload["reference_mode"], "vision")
+            self.assertEqual(payload["reference_images"], ["coat.png"])
+            self.assertEqual((payload["steps"], payload["cfg"]), (4, 1))
+
+    async def test_moss_reference_mode_reaches_mini_and_generation(self):
+        self.moss._moss_schema = {"parameters": {"properties": {
+            "reference_mode": {"enum": ["chinoll", "vision"]},
+        }}}
+        refs = [{"index": 7, "path": "cat.png", "data_uri": "data:image/png;base64,AA=="}]
+        mini = AsyncMock(return_value=({"nltags": "cat", "reference_mode": "wrong"}, "cat"))
+        manager = types.ModuleType(self.moss.__package__.rsplit(".", 1)[0] + ".chat_manager")
+        manager.ChatManager = Mock()
+        with patch.dict(sys.modules, {manager.__name__: manager}), \
+                patch.object(self.moss, "_recent_history_text", return_value=""), \
+                patch.object(self.anima, "get_chat_unlock_content_limit", return_value=False), \
+                patch.object(self.external, "_resolve_moss_refs", AsyncMock(return_value=refs)), \
+                patch.object(self.moss, "is_ready", return_value=True), \
+                patch.object(self.moss, "_write_prompt_with_mini", mini), \
+                patch.object(self.moss, "_do_generate", new_callable=AsyncMock) as generate:
+            for selected, expected in (("", "chinoll"), ("vision", "vision")):
+                await self.external._dispatch(
+                    "moss", "cat", [7], {7: "photo"}, {}, "group_1", "1:1", "task", "tool", selected,
+                )
+                self.assertEqual(mini.await_args.kwargs["reference_mode"], expected)
+                self.assertEqual(generate.await_args.args[0]["reference_mode"], expected)
+                self.assertEqual(generate.await_args.args[1], refs)
+                self.assertIsNone(generate.await_args.kwargs["edit_ref"])
+            self.assertEqual(generate.await_count, 2)
 
     async def test_manga_force_mode_leaves_tool_selection_to_manga_rules(self):
         self.draw_mode.return_value = "force"

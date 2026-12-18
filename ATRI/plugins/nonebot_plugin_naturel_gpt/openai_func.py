@@ -19,10 +19,10 @@ from .singleton import Singleton
 # 工具调用限制常量（从配置读取，这些是默认值）
 MAX_TOTAL_TOOL_CALLS = 15  # 单轮总工具调用次数限制，实际值从 LLM_MAX_TOTAL_TOOL_CALLS 配置读取
 MAX_SEARCH_TOOL_CALLS = 3  # 单轮搜索工具调用次数限制
-TERMINAL_TOOLS = {"generate_anima_image", "generate_moss_image", "remember"}  # 终端工具：超限后仍允许最后一次调用
+TERMINAL_TOOLS = {"generate_anima_image", "generate_external_image", "remember"}  # 终端工具：超限后仍允许最后一次调用
 SEARCH_TOOL_NAMES = {"bocha_search", "tavily_search"}  # 搜索工具名称
 # 仅在画图场景下暴露的工具：画图工具本体 + 为它确定作画标签的 danbooru_search / 参考图反推的 anima_reverse_tag
-_DRAW_ONLY_TOOLS = {"generate_anima_image", "generate_moss_image", "danbooru_search", "anima_reverse_tag"}
+_DRAW_ONLY_TOOLS = {"generate_anima_image", "generate_external_image", "danbooru_search", "anima_reverse_tag"}
 
 # 单次工具返回最多注入多少张图进上下文（与多模态容量上限一致，防 token 爆炸）
 _TOOL_CONTEXT_IMAGE_LIMIT = 4
@@ -261,6 +261,50 @@ FIRST_TOKEN_TIMEOUT_SECONDS = 30.0
 # 首 token 首次超时后的专属重试预算（秒）：放宽到 60s 原样重发一次，再失败即放弃
 FIRST_TOKEN_RETRY_TIMEOUT_SECONDS = 60.0
 
+
+def _first_token_diag(kwargs: Dict[str, Any], sink: Dict[str, Any], start: float) -> str:
+    """流式超时的事实诊断。
+
+    这类超时是本地 `asyncio.wait_for` 触发的，**上游不会有任何报错**，所以只能靠
+    传输层事实判断卡在哪一段：
+    - 没有 `http_status` → 尚未收到响应头，不能断言上游是否已收到请求；
+    - 有 200 但 `sse_lines` 为 0 → 请求已受理、响应头已到，是模型侧迟迟不出第一个 chunk；
+    - 有 `sse_lines` → 收到了 SSE 行但没解析出 chunk（上游在发心跳/注释行）。
+    """
+    parts: List[str] = []
+    try:
+        parts.append(f"model={kwargs.get('model')}")
+        parts.append(f"protocol={kwargs.get('protocol') or 'openai'}")
+        parts.append("proxy=已启用" if kwargs.get("proxy") else "proxy=直连")
+        parts.append(f"read_timeout={kwargs.get('timeout')}")
+        msgs = kwargs.get("messages") or []
+        n_img = 0
+        for m in msgs:
+            c = m.get("content") if isinstance(m, dict) else None
+            if isinstance(c, list):
+                n_img += sum(
+                    1 for it in c
+                    if isinstance(it, dict) and it.get("type") in ("image_url", "image", "image_file")
+                )
+        parts.append(f"messages={len(msgs)} images={n_img}")
+        parts.append(f"tools={len(kwargs.get('tools') or [])}")
+        if sink.get("url"):
+            # 自定义 URL 可包含用户凭据、密钥路径或签名参数，仅记录主机。
+            parts.append(f"host={urlsplit(sink['url']).hostname}")
+        if "http_status" in sink:
+            parts.append(f"http={sink['http_status']}")
+            parts.append(f"headers_ms={sink.get('headers_ms')}")
+            hdrs = sink.get("resp_headers") or {}
+            if hdrs:
+                parts.append("resp_headers=" + ",".join(f"{k}={v}" for k, v in hdrs.items()))
+        else:
+            parts.append("http=未收到响应头")
+        parts.append(f"sse_lines={sink.get('sse_lines', 0)}")
+    except Exception:
+        pass
+    parts.append(f"elapsed={time.monotonic() - start:.1f}s")
+    return " | " + " ".join(parts)
+
 # 内容审查拦截的降级阶梯（见 stream_response 的 except 分支）：
 #   ① 流式请求先关流式，用原模型重试当前请求一次；
 #   ② 仍被拦则保留图片和已有工具消息，改走本群 profile 的 `model_mini`（摘要模型）；
@@ -440,21 +484,17 @@ _TOOL_LOOP_TIMEOUT_TEXT = "工具调用总耗时超限。停止继续调用工�
 # force 模式强制画图提示：主流 provider 的思考模式均不兼容 tool_choice 强制指定（400），
 # force 模式改为在消息尾部追加该提示（尾部追加不破坏历史前缀缓存；仅注入一次，
 # 模型仍不调用则由 matcher 的伪造编号拦截/漫画强制画图兜底）
-_FORCE_DRAW_HINT_TEXT = (
-    "当前用户明确要求作画。你必须通过 tool_calls 调用 generate_anima_image 工具完成作画，"
-    "禁止只在文字里说「画了」「在画了」「等图吧」而不实际调用工具；任务编号只能由工具返回，禁止编造。"
-)
+_FORCE_DRAW_HINT_TEXT = "当前用户明确要求作画。你必须通过 tool_calls 调用 generate_anima_image 工具完成作画。"
 _FORCE_MANGA_DRAW_HINT_TEXT = "当前用户明确要求作画。请按漫画模式的画图规则选择工具，并通过 tool_calls 完成作画。"
-# force 模式 + 触发句同时提到 moss 与画图意图（画/p/图/换…）时改注入这条：
-# 用户点名要 moss 就不能推回 generate_anima_image（MOSS 的画面内文字/分格能力是这次请求的重点）
-_FORCE_MOSS_HINT_TEXT = (
-    "当前用户明确要求用 MOSS 作画。你必须通过 tool_calls 调用 generate_moss_image 工具完成作画，"
-    "不要改调 generate_anima_image，也不要在文字里假装已经画了；"
-    "只需要把画面构思（画什么、场景、要出现的文字）交给该工具，提示词由后台模型撰写。"
-    "任务编号只能由工具返回，禁止编造。"
-)
-# moss force 提示的「画图意图」判定词：用户口径为 画 / p / 图 / 换 等
-_MOSS_DRAW_INTENT_WORDS = ("画", "p", "图", "换", "draw")
+
+
+def _force_xdraw_hint_text(model_key: str) -> str:
+    """点名了某个画图模型（moss / seed / nb3c …）时的强制提示。"""
+    return (
+        f"当前用户明确要求用 {model_key} 作画。你必须通过 tool_calls 调用 generate_external_image 工具完成作画，"
+        f"model 填 {model_key}，不要改调 generate_anima_image。"
+    )
+
 # 轮数上限的最后一轮：除 tool_choice="none" 外再明说一句。DeepSeek 系模型在 tool_choice="none"
 # 下仍会"想"调工具，服务端不再解析，原生 DSML 标记就原样落进 content（群里出现一串
 # <｜DSML｜calls>…）；明确告知"不能再调了、直接说结果"能显著降低这种泄漏。
@@ -557,7 +597,7 @@ def strip_tool_call_xml(content: str) -> str:
 _TASK_ID_PLACEHOLDER = '[请调用 generate_anima_image 画图工具获取编号]'
 _TASK_ID_PLACEHOLDER_RE = re.compile(
     r'\[[^\]\n]*(?:编号已隐藏|请调用\s*generate_anima_image|generate_anima_image\s*画图工具'
-    r'|请调用\s*generate_moss_image|generate_moss_image\s*画图工具)[^\]\n]*\]'
+    r'|请调用\s*generate_external_image|generate_external_image\s*画图工具)[^\]\n]*\]'
 )
 
 
@@ -1410,10 +1450,12 @@ class TextGenerator(Singleton["TextGenerator"]):
                 raise RuntimeError(f"HTTP {response.status_code}: {body_text}")
             return response.json()
 
-    async def _stream_iter_openai(self, kwargs: Dict[str, Any]):
+    async def _stream_iter_openai(self, kwargs: Dict[str, Any], sink: Optional[Dict[str, Any]] = None):
         """流式调用 OpenAI-compatible API YIELD 每个 SSE chunk。
         read 超时在每个 chunk 到达时重置，总体响应时间硬上限 5 分钟。
-        """
+
+        `sink` 收集首 token 超时诊断用的事实：响应头到达耗时、HTTP 状态码、已收到的 SSE 行数。
+        超时时上游不会有任何报错（是本地 wait_for 触发的），只能靠这些事实判断卡在哪一段。"""
         import httpx
 
         # 浅拷贝避免 pop 污染调用方的 kwargs
@@ -1467,9 +1509,19 @@ class TextGenerator(Singleton["TextGenerator"]):
 
         MAX_TOTAL_SECONDS = 300.0  # 总体响应时间硬上限 5 分钟
         start_time = time.monotonic()
+        if sink is not None:
+            sink["url"] = url
+            sink["connect_started"] = True
 
         async with httpx.AsyncClient(**client_kwargs) as client:
             async with client.stream("POST", url, headers=headers, json=body) as response:
+                if sink is not None:
+                    sink["http_status"] = response.status_code
+                    sink["headers_ms"] = int((time.monotonic() - start_time) * 1000)
+                    sink["resp_headers"] = {
+                        k: v for k, v in response.headers.items()
+                        if k.lower() in ("content-type", "x-request-id", "cf-ray", "server", "retry-after")
+                    }
                 if response.status_code >= 400:
                     body_text = (await response.aread()).decode("utf-8", errors="replace")[:1000]
                     raise RuntimeError(f"HTTP {response.status_code}: {body_text}")
@@ -1480,6 +1532,8 @@ class TextGenerator(Singleton["TextGenerator"]):
                     line = line.strip()
                     if not line:
                         continue
+                    if sink is not None:
+                        sink["sse_lines"] = sink.get("sse_lines", 0) + 1
                     if line.startswith("data: "):
                         line = line[6:]
                     if line == "[DONE]":
@@ -1627,12 +1681,13 @@ class TextGenerator(Singleton["TextGenerator"]):
         protocol = str(kwargs.get("protocol") or "").lower()
         gemini_sig: Dict[str, Any] = {}
         anthropic_sink: Dict[str, Any] = {}
+        stream_diag: Dict[str, Any] = {}
         if protocol == "anthropic":
             stream_iter = self._stream_iter_anthropic(kwargs, anthropic_sink)
         elif protocol == "gemini":
             stream_iter = self._stream_iter_gemini(kwargs, gemini_sig)
         else:
-            stream_iter = self._stream_iter_openai(kwargs)
+            stream_iter = self._stream_iter_openai(kwargs, stream_diag)
         # 流式超时语义（2026-11）：两层计时，正文/工具输出开始即全部停表——
         # 1) 首 token：FIRST_TOKEN_TIMEOUT_SECONDS 内无任何 chunk → 首 token 超时；
         # 2) 思考阶段保底：自请求起算累计不超过 profile timeout（含 reasoning 与首 token 等待），
@@ -1664,9 +1719,11 @@ class TextGenerator(Singleton["TextGenerator"]):
                 if not _first_chunk_seen:
                     raise FirstTokenTimeoutError(
                         f"流式首 token 超过 {_first_token_budget:.0f}s 未到达，判定上游挂起"
+                        + _first_token_diag(kwargs, stream_diag, _stream_start)
                     ) from _te
                 raise ThinkPhaseTimeoutError(
                     f"思考阶段超过 {_think_timeout:.0f}s 未产出正文，判定本轮超时"
+                    + _first_token_diag(kwargs, stream_diag, _stream_start)
                 ) from _te
             except StopAsyncIteration:
                 break
@@ -1934,16 +1991,17 @@ class TextGenerator(Singleton["TextGenerator"]):
                 _trigger_text = str(c or "")
                 break
         _has_draw_request = any(kw in _trigger_text.lower() for kw in _DRAWING_KEYWORDS)
-        # MOSS：工具常驻暴露（不按触发句屏蔽，本群 rg moss off 时 get_tool_schemas 会过滤），
-        # 这里只判定「本轮是不是点名要 moss 且本群开启了触发」，供 force 模式选提示文案。
-        from .llm_tool_plugins import moss_generate as _moss
-        _has_moss_request = (
-            type == "chat"
-            and bool(request_chat_key)
-            and _moss.get_moss_enabled(request_chat_key)
-            and _moss.mentions_moss(_trigger_text)
-        )
-        _has_moss_draw_intent = any(k in _trigger_text.lower() for k in _MOSS_DRAW_INTENT_WORDS)
+        # 点名了某个画图模型（moss / seed / nb3c …）且本群开通了它：
+        # force 模式要注入「用该模型」的强制提示，不能把点名请求推回 generate_anima_image。
+        # 没点名模型的作画请求走 _FORCE_DRAW_HINT_TEXT（明确告知用 anima）。
+        from .llm_tool_plugins import external_draw as _xdraw
+        _xdraw_model = None
+        if type == "chat" and bool(request_chat_key) and _xdraw.is_enabled():
+            _named = _xdraw.mentions_draw_model(_trigger_text)
+            if _named:
+                _ok, _ = _xdraw.check_allowed(request_chat_key, _named)
+                if _ok:
+                    _xdraw_model = _named
         tool_schemas = (
             get_tool_schemas(plugin_config, request_chat_key)
             if plugin_config and type == "chat" else []
@@ -1958,7 +2016,7 @@ class TextGenerator(Singleton["TextGenerator"]):
         # 工具调用计数器
         total_tool_calls = 0  # 总工具调用次数
         search_tool_calls = 0  # 联网搜索工具调用次数
-        has_draw_call = False  # 是否已调用过画图工具（generate_anima_image / generate_moss_image）
+        has_draw_call = False  # 是否已调用过画图工具（generate_anima_image / generate_external_image）
         _allow_terminal_tools = False  # 工具超限后进入终端阶段：允许终端工具（画图/记忆）单次调用后收尾
         _terminal_wrapup_pending = False  # 终端工具已执行一次，下一轮为无工具收尾轮（tool_choice="none"）
         _bad_json_retries = 0  # 工具参数 JSON 全丢的重试次数（≤1，第二次撤工具强制出文本）
@@ -2176,14 +2234,14 @@ class TextGenerator(Singleton["TextGenerator"]):
                 # 末尾是 assistant(tool_calls) 时跳过注入，避免 system 隔断 tool_calls → tool 响应的
                 # 连续配对）。模型仍不调用时由 matcher 的伪造编号拦截/漫画强制画图兜底。
                 # 点名 MOSS 时用专用提示。漫画模式的其他请求按画图规则选工具。
-                _force_moss_request = (
+                # 点名了画图模型（moss / seed / nb3c …）且本群已开通：不能推回 anima。
+                _force_xdraw_request = (
                     type == "chat"
                     and _draw_mode == "force"
-                    and _has_moss_request
-                    and _has_moss_draw_intent
+                    and _xdraw_model is not None
                 )
                 if (
-                    (_force_moss_request or _force_draw_request)
+                    (_force_xdraw_request or _force_draw_request)
                     and not has_draw_call
                     and not _force_draw_hint_injected
                 ):
@@ -2192,9 +2250,9 @@ class TextGenerator(Singleton["TextGenerator"]):
                     if not (_tail_msg.get("role") == "assistant" and _tail_msg.get("tool_calls")):
                         hint = _FORCE_DRAW_HINT_TEXT
                         draw_tool = "anima"
-                        if _force_moss_request:
-                            hint = _FORCE_MOSS_HINT_TEXT
-                            draw_tool = "moss"
+                        if _force_xdraw_request:
+                            hint = _force_xdraw_hint_text(_xdraw_model)
+                            draw_tool = _xdraw_model
                         elif _is_manga:
                             hint = _FORCE_MANGA_DRAW_HINT_TEXT
                             draw_tool = "漫画模式"
@@ -2692,7 +2750,7 @@ class TextGenerator(Singleton["TextGenerator"]):
                 # force 提示与画图兜底据此收手，避免 moss 出图后又补一张 anima
                 if not is_last_round or _allow_terminal_tools:
                     draw_in_tool_calls = any(
-                        _get(_get(tc, "function", {}), "name", "") in ("generate_anima_image", "generate_moss_image")
+                        _get(_get(tc, "function", {}), "name", "") in ("generate_anima_image", "generate_external_image")
                         for tc in tool_calls
                     )
                     if draw_in_tool_calls:
@@ -3007,7 +3065,7 @@ class TextGenerator(Singleton["TextGenerator"]):
                     if request_state is not None:
                         request_state["_first_token_timeout"] = FIRST_TOKEN_RETRY_TIMEOUT_SECONDS
                     logger.warning(
-                        f"流式首 token 超时，放宽至 {FIRST_TOKEN_RETRY_TIMEOUT_SECONDS:.0f}s 原样重试一次: {str(e)[:160]}"
+                        f"流式首 token 超时，放宽至 {FIRST_TOKEN_RETRY_TIMEOUT_SECONDS:.0f}s 原样重试一次: {str(e)[:800]}"
                     )
                     await asyncio.sleep(_TRANSIENT_RETRY_DELAYS[0])
                     loop_start += _TRANSIENT_RETRY_DELAYS[0]

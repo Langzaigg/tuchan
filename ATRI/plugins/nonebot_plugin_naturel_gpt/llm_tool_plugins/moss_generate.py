@@ -7,10 +7,9 @@
 - 真正的提示词由摘要模型（profile.model_mini）在 MOSS 专属画图知识（/moss/knowledge）
   下独立编写，写完直接调 /moss/generate 出图。MOSS 的 Layout JSON / tag 体系因此不会
   进入主模型上下文，避免污染主模型（用户明确要求的边界）。
-- 聊天里的调用时机由会话对应的 schema 约束。`rg moss <画面描述>` 可以直接作画，不经主模型。
-- 参考图：从 [图片N] 编号取图 → 经 image_cache 规范化后落盘（ComfyUI 与本机同机时
-  传绝对路径，上游会按内容哈希复制进 input 目录）→ 作为 reference_images 送 MOSS
-  文本编码器的视觉分支（Picture 1..N，最多 4 张）。
+- 聊天里的调用时机由会话对应的 schema 约束。`rg xdraw moss <画面描述>` 经 external_draw 直接作画。
+- 参考图从 [图片N] 按顺序取图并按任务落盘。新版上游默认用 chinoll 编辑首图，
+  需要重新构图时可选 vision。edit_image 独立控制 VAE 采样底图。
 """
 
 import asyncio
@@ -125,7 +124,7 @@ def mentions_moss(text: str) -> bool:
     return bool(_MOSS_WORD_RE.search(text or ""))
 
 
-# 指令通道的「改图意图」词：只用于决定单张附件是 VAE 底图还是 TE 参考图；
+# 指令通道的「改图意图」词：只用于决定单张附件是 VAE 底图还是参考图；
 # 主模型通道由它自己选择 edit_image / reference_images，不走这个启发式。
 _EDIT_INTENT_WORDS = (
     "改", "p图", "p一下", "p 一下", "微调", "修改", "换成", "换装", "换衣服", "变成", "调成",
@@ -161,15 +160,23 @@ def get_moss_enabled(chat_key: str) -> bool:
 
 
 def is_ready() -> bool:
-    """工具是否可对外提供服务：开关打开 + schema/knowledge 已拉到 + 工具已注册。"""
-    if not is_enabled() or not _moss_available:
-        return False
-    from . import is_moss_tool_enabled
-    return is_moss_tool_enabled()
+    """MOSS 后端是否可提供服务：开关打开 + schema/knowledge 已拉到。
+
+    旧入口 generate_moss_image 已下线，MOSS 只作为 external_draw 的一个后端使用，
+    不再依赖工具注册状态。
+    """
+    return bool(is_enabled() and _moss_available)
 
 
 def get_schema() -> Optional[Dict[str, Any]]:
     return _moss_schema
+
+
+def reference_modes() -> List[str]:
+    """只提供当前上游声明的模式。旧上游没有这个字段，仍走原视觉参考。"""
+    props = ((_moss_schema or {}).get("parameters") or {}).get("properties") or {}
+    supported = (props.get("reference_mode") or {}).get("enum") or []
+    return [mode for mode in ("chinoll", "vision") if mode in supported]
 
 
 def get_knowledge() -> str:
@@ -201,10 +208,8 @@ def _is_local_service() -> bool:
 _MOSS_TOOL_GUIDE = (
     "你只需要把画面构思交给它：画谁/画什么、在做什么、场景与气氛；"
     "不要写 tag 串、不要写排版坐标/JSON、不要自己编造提示词——MOSS 的提示词由后台专门的模型按它的画图知识独立撰写。"
-    "用户发图要求参考/照着画时，把图片编号填进 reference_images。"
-    "用户要求改已有图（p图、换装、换表情、改背景、把图里某人/某个名字/头像/文字换成别的、保留原构图）时填 edit_image，"
-    "它走 VAE 潜空间、保持原图宽高比，比 reference_images 贴近原图得多；"
-    "reference_images 是「照着这个画一张新的」，edit_image 是「在这张上改」。"
+    "参考图编号放入 reference_images，首图提供构图，后续图补充人物或物件。"
+    "需要用已有底图作为 VAE 采样起点时填 edit_image。"
     "图片生成完成后会自动发送，不要只回复文字而不调用工具。"
 )
 
@@ -234,7 +239,7 @@ schema = {
                 "reference_images": {
                     "type": "array",
                     "items": {"type": "integer"},
-                    "description": "参考图编号（上下文里 [图片N] 的 N），最多 4 张，可选。只作语义参考（人物/道具/画风），不改画幅。",
+                    "description": "参考图编号（上下文里 [图片N] 的 N），最多 4 张，先放主图，再放补充参考图。",
                 },
                 "edit_image": {
                     "type": "integer",
@@ -505,6 +510,7 @@ def _build_mini_messages(
     edit_ref: Optional[Dict[str, Any]] = None,
     # 仅为兼容调用方保留；提示词里不再出现任何强度/步数/分辨率之类的内部参数
     edit_denoise: float = 0.0,
+    reference_mode: str = "vision",
 ) -> List[Dict[str, Any]]:
     messages: List[Dict[str, Any]] = []
     if bot_persona:
@@ -526,7 +532,7 @@ def _build_mini_messages(
         "- 混合写法：tag 字段（逗号分隔的 Danbooru 标签，英文）在前，nltags 是后排的英文完整句子；**nltags 必填**。\n"
         "- quality_meta_year_safe 一个字段四段：Quality → Score → Meta → Year → 安全等级，"
         "例 \"masterpiece, best quality, highres, year 2026, safe\"。质量词点到为止，score_N 可省略。\n"
-        "- count 写人数（1girl / 2girls / 1boy / no humans）；character / series 只写你确定的角色与作品，不确定就留空，禁止编造；"
+        "- count 写人数（1girl / 2girls / 1boy / no humans）；character / series 只写你确定的角色与作品，不确定就留空；"
         "appearance 只在单角色时写（发色发型/瞳色/服装/饰品），多角色留空、把各人外貌就近写进 nltags；artist 不确定就不要填。\n"
         "- tags 放动作、服装细节、构图、道具；environment 放场景、天气、光线、背景；style 放画风/媒介（如 anime color、watercolor）。\n"
         f"- {_safety_rule(unlock)}\n"
@@ -563,7 +569,14 @@ def _build_mini_messages(
         "- 构思里点名的内容必须出现在输出里。"
     )})
     messages.append({"role": "system", "content": f"[画面构思]\n{idea}"})
-    if refs:
+    if refs and reference_mode == "chinoll":
+        messages.append({"role": "system", "content": (
+            f"[MOSS 参考图] 共 {len(refs)} 张。首图是编辑源图，其余图片按顺序提供补充细节。"
+            "用 nltags 简洁描述目标成图，明确变化部位和需要保留的主体特征、构图及背景。"
+            "只借用附图中点名的内容，写清放置位置。避免引入额外主体或附图背景。"
+            "图号仅用于理解构思，写提示词时用画面中的主体名称，不写 Picture 占位符。"
+        )})
+    elif refs:
         messages.append({"role": "system", "content": (
             f"[参考图] 本次随消息附上 {len(refs)} 张参考图，按顺序是 Picture 1..{len(refs)}。"
             "写 nltags 与各元素 caption 时用 \"Picture 1\" 这样的说法指代对应主体，"
@@ -722,6 +735,7 @@ async def _write_prompt_with_mini(
     unlock: bool = False,
     edit_ref: Optional[Dict[str, Any]] = None,
     edit_denoise: float = 0.0,
+    reference_mode: str = "vision",
 ) -> Tuple[Optional[Dict[str, Any]], str]:
     """让摘要模型独立写 MOSS 提示词。返回 (布局草稿, 原始输出)。"""
     from ..openai_func import TextGenerator
@@ -740,7 +754,7 @@ async def _write_prompt_with_mini(
             logger.warning(f"[MOSS] 取会话 profile 失败，回退实例默认配置: {e}")
     messages = _build_mini_messages(
         idea, bot_persona, persona_text, history_text, refs, width, height,
-        unlock=unlock, edit_ref=edit_ref, edit_denoise=edit_denoise,
+        unlock=unlock, edit_ref=edit_ref, edit_denoise=edit_denoise, reference_mode=reference_mode,
     )
     try:
         text, ok = await tg.get_response(messages, type="summarize", request_profile=profile)
@@ -1067,14 +1081,14 @@ async def _do_generate(
     paths = [r["path"] for r in refs if r.get("path")]
     if paths:
         payload["reference_images"] = paths[:_MOSS_MAX_REFS]
-    # 改图：底图走 VAE latent，和 TE 参考图互不影响；denoise 由摘要模型按改动幅度选，
-    # 缺省 0.62（保留构图、允许换人/换文字），并且一律绕开「伪文字带」。
+    # VAE 底图独立于参考图条件，重绘强度由本地规则控制。
     if edit_ref and edit_ref.get("path"):
         payload["edit_image"] = edit_ref["path"]
         payload["edit_denoise"] = _normalize_edit_denoise(
             layout.get("edit_denoise") or edit_ref.get("denoise")
         )
     payload.setdefault("steps", _MOSS_STEPS)
+    payload.setdefault("cfg", _MOSS_CFG)
     payload.setdefault("filename_prefix", f"atrI_{task_id.replace('-', '_')}")
     if payload.get("steps") is not None:
         try:
@@ -1101,10 +1115,12 @@ async def _do_generate(
                 }
                 fallback.update({
                     "width": layout.get("width"), "height": layout.get("height"),
-                    "steps": payload.get("steps"), "filename_prefix": payload["filename_prefix"],
+                    "steps": payload["steps"], "cfg": payload["cfg"], "filename_prefix": payload["filename_prefix"],
                 })
                 if paths:
                     fallback["reference_images"] = paths[:_MOSS_MAX_REFS]
+                    if "reference_mode" in payload:
+                        fallback["reference_mode"] = payload["reference_mode"]
                 if payload.get("edit_image"):
                     fallback["edit_image"] = payload["edit_image"]
                     fallback["edit_denoise"] = payload["edit_denoise"]
@@ -1164,12 +1180,21 @@ async def _run_pipeline(
     task_id: str,
     source: str,
     edit_ref: Optional[Dict[str, Any]] = None,
+    reference_mode: str = "",
 ) -> None:
     """摘要模型写提示词 → 调 MOSS 出图 → 发送。edit_ref 非空时走 VAE 改图路径。"""
     from ..chat_manager import ChatManager
     from . import anima_generate
 
-    # 改图：画布按原图比例取 16 的倍数，并抬到 ≈1.7MP（否则小字渲染成伪字）
+    modes = reference_modes() if refs else []
+    mode = (reference_mode or modes[0]) if modes else "vision"
+    if modes and mode not in modes:
+        await _send_text_with_ctx(send_ctx, "当前 MOSS 服务不支持这个参考图模式。")
+        return
+    if mode == "chinoll" and any(not ref.get("path") for ref in refs):
+        await _send_text_with_ctx(send_ctx, "MOSS 编辑需要可读取的参考图，请检查图片和本机 ComfyUI 路径。")
+        return
+    # VAE 底图只做 16 像素对齐，普通参考图沿用调用方选择的画幅。
     if edit_ref and edit_ref.get("width") and edit_ref.get("height"):
         width, height = _edit_canvas_size(edit_ref["width"], edit_ref["height"])
         logger.info(
@@ -1197,9 +1222,11 @@ async def _run_pipeline(
     edit_denoise = _recommend_edit_denoise(idea) if edit_ref else 0.0
     draft, raw = await _write_prompt_with_mini(
         idea, bot_persona, persona_text, history_text, refs, width, height, chat_key,
-        unlock=unlock, edit_ref=edit_ref, edit_denoise=edit_denoise,
+        unlock=unlock, edit_ref=edit_ref, edit_denoise=edit_denoise, reference_mode=mode,
     )
     layout = _sanitize_layout(draft, idea, width, height, unlock=unlock, edit=bool(edit_ref))
+    if modes:
+        layout["reference_mode"] = mode
     if edit_ref:
         layout["edit_denoise"] = _recommend_edit_denoise(idea)
         logger.info(f"[MOSS] 改图强度固定 {layout['edit_denoise']:.2f}（不暴露给模型）{task_id}")
@@ -1325,7 +1352,7 @@ def submit_direct(
     edit: bool = False,
 ) -> str:
     """`rg moss <画面描述>` 指令：不经主模型，直接走同一条摘要模型 → MOSS 流水线。
-    edit=True 且只有一张图时，这张图作为 VAE 改图底图（p 图），否则作语义参考图。"""
+    edit=True 且只有一张图时，这张图作为 VAE 改图底图，否则使用上游参考图流程。"""
     if not is_enabled():
         return "MOSS 画图功能未启用（MOSS_ENABLE=false）。"
     if not _moss_available:

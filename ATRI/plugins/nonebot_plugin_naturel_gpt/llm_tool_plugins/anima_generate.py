@@ -140,7 +140,7 @@ MANGA_RULES = (
 )
 
 MANGA_MOSS_TRIGGER_RULE = (
-    "漫画模式只在当前用户点名用 MOSS 作画，或成图需要复杂配字时调用 generate_moss_image。"
+    "漫画模式只在当前用户点名用 MOSS 作画，或成图需要复杂配字时调用 generate_external_image（model 填 moss）。"
     "复杂配字包括多句气泡对白、多个指定位置的文字区，以及需要准确排版的标题与正文。"
     "普通插画、动作神态、群友互动、无字分格和简单配字用 generate_anima_image。"
 )
@@ -700,7 +700,6 @@ def get_draw_s1_rules(is_manga: bool) -> str:
     """S1 工具段的画图行为短规则（常驻注入，条件：本群画图工具实际可用，即 draw_mode != "off" 或漫画模式）。
     只保留行为约束；参数文档类内容在 generate_anima_image 的 schema description 内。"""
     rules = (
-        "调用 generate_anima_image 必须走 tool_calls，只在文字里说「在画了」不算画画；任务编号只能由工具返回，禁止编造，等工具返回后再引用编号。\n"
         "历史消息中的「在画了」「等出图」是上一轮的结果，每次新的作画请求必须重新调用工具。\n"
         "人称对应：用户消息里的「我」指这条消息的发送者本人，「你」才指你（当前角色），画谁不要搞反。\n"
     )

@@ -530,11 +530,10 @@ async def _(matcher_:Matcher, event: MessageEvent, bot:Bot, arg: Message = Comma
     if not permit_success:
         await identity.finish(permit_msg if permit_msg else "对不起！你没有权限进行此操作 ＞﹏＜")
 
-    # rg moss <画面描述>：MOSS 独立通道（摘要模型写提示词 → 出图），不经主模型。
-    # 走这里而不是 cmd 路由，是为了拿到 event 里本条消息 / 引用回复的参考图。
-    _moss_reply = _submit_moss_command(raw_cmd, event, bot, chat_key)
-    if _moss_reply is not None:
-        await identity.finish(_moss_reply)
+    # rg xdraw <模型> <画面描述>：外部画图，按模型名分流（走这里是为了拿参考图）。
+    _xdraw_reply = _submit_xdraw_command(raw_cmd, event, bot, chat_key)
+    if _xdraw_reply is not None:
+        await identity.finish(_xdraw_reply)
 
     # 执行命令 *取消注释下列行以启用新的命令执行器*
     res = cmd.execute(
@@ -586,39 +585,35 @@ def _collect_moss_refs(event: MessageEvent) -> List[str]:
     return list(dict.fromkeys(urls))[:4]
 
 
-def _submit_moss_command(raw_cmd: str, event: MessageEvent, bot: Bot, chat_key: str) -> Optional[str]:
-    """`rg moss <画面描述>` 的实际执行：解析描述 + 取参考图，交给 MOSS 独立通道。
-    返回要回复的文本；不是 moss 指令时返回 None（交给常规指令路由）。"""
+""" ======== 外部画图指令（rg xdraw <模型> <画面描述>）======== """
+
+def _submit_xdraw_command(raw_cmd: str, event: MessageEvent, bot: Bot, chat_key: str) -> Optional[str]:
+    """`rg xdraw <模型> <画面描述>`：按模型名分流到 seed / nb3c / moss。
+    返回要回复的文本；不是 xdraw 指令时返回 None（交给常规指令路由）。"""
     cmd = (raw_cmd or "").lstrip()
-    match = re.match(r'^moss(?:\s+|$)', cmd, re.IGNORECASE)
+    match = re.match(r'^xdraw(?:\s+|$)', cmd, re.IGNORECASE)
     if not match:
         return None
-    idea = cmd[match.end():].strip()
-    from .llm_tool_plugins import moss_generate
-    if idea.lower() in ("on", "off"):
-        enabled = idea.lower() == "on"
-        moss_generate.set_moss_enabled(chat_key, enabled)
-        if enabled:
-            return "已开启 MOSS 触发：聊天里提到 moss（或需要画面内文字/分格排版）时会调用 MOSS 画图。"
-        return "已关闭 MOSS 触发：聊天里不再自动用 MOSS，只能用 rg moss <画面描述> 提交任务。"
-    if not idea:
-        state = "开启" if moss_generate.get_moss_enabled(chat_key) else "关闭"
+    rest = cmd[match.end():].strip()
+    from .llm_tool_plugins import external_draw
+
+    if not rest:
+        models = external_draw.list_models_for(chat_key)
         return (
-            f"当前 MOSS 触发：{state}\n"
-            "用法：rg moss <画面描述>（可 @我 并附参考图）\n"
-            "      rg moss on|off  开启/关闭聊天里的 MOSS 触发\n"
-            "例：rg moss 雨夜街角的白猫，四格漫画，格子里写「又下雨了」"
+            "用法：rg xdraw <模型> <画面描述>（可 @我 并附参考图）\n"
+            f"本群可用模型：{'、'.join(models) if models else '（未开通）'}"
         )
-    ref_urls = _collect_moss_refs(event)
-    # 只有一张图 + 话里有改图意图时，这张图作为 VAE 改图底图（保持构图/比例）；
-    # 多图或只是「照着画」时仍走 TE 参考图路径。
-    edit = len(ref_urls) == 1 and moss_generate.looks_like_edit_intent(idea)
-    return moss_generate.submit_direct(
+    parts = rest.split(None, 1)
+    model_name = parts[0]
+    idea = parts[1].strip() if len(parts) > 1 else ""
+    if not idea:
+        return f"用法：rg xdraw {model_name} <画面描述>（可 @我 并附参考图）"
+    return external_draw.submit_direct(
         chat_key=chat_key,
         bot_id=str(bot.self_id),
+        model_name=model_name,
         idea=idea,
-        ref_urls=ref_urls,
-        edit=edit,
+        ref_urls=_collect_moss_refs(event),
     )
 
 
@@ -1457,7 +1452,7 @@ async def do_msg_response(
         if not manga_mode or not anima_generate.get_manga_mode(chat_key):
             return
         tool_names = {tm.get("name") for tm in tool_msgs if tm.get("role") == "tool"}
-        if "generate_moss_image" in tool_names:
+        if "generate_external_image" in tool_names:
             anima_generate.mark_manga_drawn(chat_key)
             return
         if "generate_anima_image" in tool_names:

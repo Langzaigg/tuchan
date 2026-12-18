@@ -8,14 +8,16 @@ from nonebot import logger
 from . import anima_generate
 from . import anima_reverse_tag
 from . import moss_generate
+from . import external_draw
 
 # 工具注册表: {name: (schema, run_func)}
 TOOL_REGISTRY: Dict[str, Tuple[Dict[str, Any], Callable]] = {}
 
 # 不参与自动发现的模块（anima_characters 是人设库客户端，不是工具；
 # anima_reverse_tag 随画图工具由 enable_anima_tool() 显式注册；
-# moss_generate 需要先拉到 /moss/schema 才注册，由 enable_moss_tool() 显式注册）
-_EXCLUDED_MODULES = {"__init__", "common", "anima_generate", "anima_characters", "anima_reverse_tag", "moss_generate"}
+# moss_generate 只作为 external_draw 的后端，不再注册独立工具；
+# draw_protocols 是纯协议层无 schema/run；external_draw 由 enable_external_draw_tool() 显式注册）
+_EXCLUDED_MODULES = {"__init__", "common", "anima_generate", "anima_characters", "anima_reverse_tag", "moss_generate", "draw_protocols", "external_draw"}
 
 
 def _discover_tools(config) -> None:
@@ -118,20 +120,19 @@ def is_anima_tool_enabled() -> bool:
     return "generate_anima_image" in TOOL_REGISTRY
 
 
-def enable_moss_tool() -> bool:
-    """注册 MOSS 画图工具（前提取到 /moss/schema；独立于 Anima 工作流集）。
-    schema 刻意精简：MOSS 的提示词知识只给摘要模型，不进主模型上下文。"""
-    if not moss_generate.is_enabled() or moss_generate.get_schema() is None:
+def enable_external_draw_tool() -> bool:
+    """注册外部画图工具（按模型名分流到 seed / nb3c / moss）。"""
+    if not external_draw.is_enabled():
         return False
-    if "generate_moss_image" in TOOL_REGISTRY:
+    if "generate_external_image" in TOOL_REGISTRY:
         return True
-    TOOL_REGISTRY["generate_moss_image"] = (moss_generate.schema, moss_generate.run)
+    TOOL_REGISTRY["generate_external_image"] = (external_draw.schema, external_draw.run)
     return True
 
 
-def disable_moss_tool() -> None:
-    TOOL_REGISTRY.pop("generate_moss_image", None)
+def disable_external_draw_tool() -> None:
+    TOOL_REGISTRY.pop("generate_external_image", None)
 
 
-def is_moss_tool_enabled() -> bool:
-    return "generate_moss_image" in TOOL_REGISTRY
+def is_external_draw_tool_enabled() -> bool:
+    return "generate_external_image" in TOOL_REGISTRY

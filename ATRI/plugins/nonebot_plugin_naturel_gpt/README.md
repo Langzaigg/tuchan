@@ -283,7 +283,7 @@ LLM_DISABLED_TOOLS: []  # 按模块名禁用指定工具，如 pixiv_search
 | `anime_trace` | AnimeTrace 以图识角色 |
 | `anima_reverse_tag` | 参考图提示词反推（随画图工具注册，参考图作画前置步骤） |
 | `generate_anima_image` | ComfyUI Anima AI 画图（`anima_generate.py`） |
-| `generate_moss_image` | MOSS-Image 画图（`moss_generate.py`，独立通道：摘要模型写提示词，按需触发） |
+| `generate_external_image` | 统一画图入口（`external_draw.py`）：按用户点名的模型分流到 seed / nb3c / moss |
 | `memory` | 长期记忆（群 / 用户 scope，模型自主维护） |
 | `nas_game_list` | NAS 游戏目录查询（白名单群限定） |
 | `vision` | 视觉理解：纯文本模型借助独立视觉模型看图 |
@@ -378,26 +378,63 @@ MANGA_IDLE_MINUTES: 5
 MANGA_IDLE_ROUNDS: 5
 ```
 
-#### generate_moss_image（moss_generate.py）
+#### generate_external_image（external_draw.py + draw_protocols.py）
 
-用途：调用上游 MOSS-Image（独立接口 `/moss/*`，不在 `/anima/workflows` 里）出图。MOSS 擅长**画面内中英文字面文字**、漫画分格与海报排版，提示词是新版**混合写法**：结构化 tag 字段（`quality_meta_year_safe` / `count` / `character` / `series` / `appearance` / `artist` / `style` / `tags` / `environment`）+ `nltags` 自然语言句子，需要精确摆放时再加 `elements`。
+用途：**统一画图入口**，按用户点名的模型分流到三条工作流。旧的 `generate_moss_image` 已下线，MOSS 并入这里（`model=moss`）。
 
-**职责边界**：主模型只给「画面构思」（画谁/什么、场景、气氛）和参考图/改图编号，**不写提示词、不写框位**；提示词由摘要模型（`model_mini`）在 `/moss/knowledge` 下独立写成上述 JSON 后由后台调 `/moss/generate`。MOSS 的 Layout/tag 知识因此不会进入主模型上下文。**采样默认值从 `/moss/schema` 的 `steps.default` 读取**（上游已改 4 步 `res_multistep`，bot 不再写死 8）。
+| 模型 | 协议 | 端点 | 参考图字段 |
+|---|---|---|---|
+| `seed`（豆包 Seedream） | `images` | `/v1/images/generations` | `image` 数组 |
+| `nb3c`（Nano Banana） | `chat` | `/v1/chat/completions` | `image_url` 数组 |
+| `moss` | 本机 | `/moss/generate` | 摘要模型润色后提交 |
 
 ```yaml
-MOSS_ENABLE: true   # 上游 /moss/* 不可用时自动跳过注册
+EXTERNAL_DRAW_ENABLE: true
+EXTERNAL_DRAW_ENDPOINTS:
+  seed:
+    protocol: images          # images = /v1/images/generations；chat = /v1/chat/completions
+    base_url: https://api.chatanywhere.tech
+    api_key: sk-xxx
+    model: doubao-seedream-5-5-261028
+    size: auto                # auto = 按画幅贴着 ≤2.61M 计费档上限算；也可写死像素值如 1211x2153
+    aliases: [seedream, 豆包, doubao]
+  nb3c:
+    protocol: chat
+    base_url: https://api.chatanywhere.tech
+    api_key: sk-xxx
+    model: gemini-nano-banana-3-c
+    aliases: [香蕉, banana]
+EXTERNAL_DRAW_WHITELIST:      # 群号 → 该群可用的模型别名（moss 也走这个白名单）
+  '123456789': [seed, nb3c]
 ```
 
-- **触发** 普通模式可在用户点名 MOSS，或需要画面内准确文字、分格漫画、海报级排版时使用。漫画模式只在当前用户点名用 MOSS 作画，或成图需要多句气泡对白、多个指定位置的文字区等复杂配字时使用。普通插画、无字分格和简单配字走 Anima。`rg draw force` 下，触发句同时含 MOSS 与画图意图时，临时提示会要求调用 MOSS。
-- **开关**：`rg moss on|off` 切本群「聊天里触发 MOSS」的开关（默认开，持久化）。关闭后聊天里不再暴露 MOSS 工具，但 `rg moss <描述>` 指令仍可提交任务。
-- **指令**：`rg moss <画面描述>` 直接作画，不经主模型；可 @机器人 附参考图，也支持引用一条带图的消息。`rg moss` 不带参数查看当前开关与用法。单图 + 改图意图（改/p图/微调/换成/换装…）时自动走改图通道。
+- **触发**：用户点名某个模型 + 有画图意图时才用本工具；没点名模型的作画请求走 `generate_anima_image`。`rg draw force` 下点名模型会注入「必须用该模型」的强制提示。
+- **指令**：`rg xdraw <模型> <画面描述>`，可 @机器人 附参考图。
+- **白名单**：群号不在 `EXTERNAL_DRAW_WHITELIST` 里就不暴露该工具；私聊一律不可用。
+- **任务单号按模型加前缀**：`moss-XXXXXX` / `seed-XXXXXX` / `nano-XXXXXX`，群里一眼能看出是谁画的。
+- **图片引用统一格式**：文本里 `[图片N]`（全局可见编号）和 `图N` / `@图N` / `Picture N` / `image N`（位置引用）都认，按出现顺序解析成数组并改写成位置引用 `图 K`。位置引用按**可见图片表排序**取，不指向正在成型的数组（会自指撞图）。消息链路仍用 `[图片N]`，不要改。
+- **Seedream 必须走 `image` 数组**：走 `/v1/images/edits` + multipart 文件字段时中转站不映射 image 参数，返回 200 但 `usage.input_images == 0`（参考图静默丢失、构图被整体重绘）。
+- **Seedream 尺寸贴 2.61M 上限**：按输出像素分档计费（≤2.61M=0.1144 CA，2.61M–4.63M=0.2024 CA），`size: auto` 按画幅反算到刚好卡在最便宜档（1:1→1614²、16:9→2144×1206、9:16→1206×2144）。
+- **Nano Banana 的分辨率参数全部失效**：`size` / `image_config` / `generation_config` 都被中转站静默忽略，只能靠提示词描述。
+- **输入图压到 2.6M 像素 / JPEG q85**：更大的 base64 会让中转站 524（**超时照样计费**）。
+
+#### MOSS 后端（moss_generate.py）
+
+用途：作为 `generate_external_image` 的 `moss` 分支，调用上游 MOSS-Image（独立接口 `/moss/*`）出图。MOSS 擅长**画面内中英文字面文字**、漫画分格与海报排版，提示词是新版**混合写法**：结构化 tag 字段（`quality_meta_year_safe` / `count` / `character` / `series` / `appearance` / `artist` / `style` / `tags` / `environment`）+ `nltags` 自然语言句子，需要精确摆放时再加 `elements`。
+
+**职责边界**：主模型只给「画图原始文本」和参考图编号，**不写提示词、不写框位**；提示词由摘要模型（`model_mini`）在 `/moss/knowledge` 下独立写成上述 JSON 后由后台调 `/moss/generate`。MOSS 的 Layout/tag 知识因此不会进入主模型上下文。**采样默认值从 `/moss/schema` 的 `steps.default` 读取**（上游已改 4 步 `res_multistep`，bot 不再写死 8）。
+
+```yaml
+MOSS_ENABLE: true   # 上游 /moss/* 不可用时该分支回绝，不影响 seed / nb3c
+```
+
 - **两条图片输入路径**：
-  - `reference_images`（TE 视觉分支）：只作语义参考（人物/道具/画风），画幅由 `aspect` 决定，**不保留原图构图**，最多 4 张。语义是「照着这张画一张新的」。
-  - `edit_image`（VAE latent，p 图）：`LoadImage → ImageScale → VAEEncode` 作为初始 latent，**按原图宽高比取 16 的倍数**，构图/包装文字会保留。语义是「在这张上改」。实测同一张杯面图换角色，构图与康师傅包装文字原样保留，明显优于 TE 路径。
-- **改图口径：整体合理度 > 逐像素还原度**。评判先看成图是否自洽可信（文字通顺、版式对齐、无伪文字/残肢/错位），再看像不像原图。三组同图对照（换角色、评论区改名+换头像、黑白漫画换角色+改三格）结论一致：**改图默认走 `edit_image`**，TE 在文字密集图上会把原文当图案重新编造（用户名碎片混进正文、点赞数错乱）。
+  - `reference_images` 最多 4 张。默认 `reference_mode="chinoll"`，按出现顺序用第一张作编辑源图，后续图提供细节。选择 `vision` 时按视觉特征重新构图。上游未声明该字段时沿用旧视觉参考。
+  - `edit_image` 是独立的 VAE 底图重绘路径，按原图尺寸向上对齐到 16。
+- **局部编辑**用 `rg xdraw moss 黄色大衣变成深青色，人物和背景保持原样` 并附图即可。未写编号时按附件顺序使用图片，明确写图号时按引用顺序取图。聊天工具按群白名单提供模式选择。
 - **`edit_denoise` 固定 0.70，不暴露给任何模型**（`_EDIT_DENOISE_FIXED`）：不按场景分支、不进主模型 schema、也不让摘要模型输出。0.70 是两类场景都能接受的通用值——漫画（换角色+三格改递进）分格/镜头/气泡全保、台词全对、格序正确、无伪字；评论区截图版式与金额保得住，后两行与小字会漂（模型能力上限）。实测更低无收益：0.60/0.50 在漫画里推不动「吃胡萝卜」这个改动。`denoise=1.0` 会丢弃 VAE latent（模型看不到原图，等于重画），不能用于改图；`_normalize_edit_denoise()` 另有死区护栏，0.33-0.58 一律抬到 0.62。
-- **改图步数下限 6**：同图实测 4 步底部气泡出伪字、6 步消失、8 步无额外收益且更易出现悬空道具/分格错序。非改图仍用 schema 默认 4 步。
-- **提示词写「成品描述」，不写改动方案**：摘要模型拿到的框架是「那张图只是参照物，输出成图本身的描述」，并禁止「保留/不变/替换/改成/原本/原图」这类口吻；主模型 `idea` 也要求直接描述成品。另有 `[构思是唯一准绳]` 约束：构思优先于参照图、点名项不许漏/换/弱化、不许新增主体或整条内容、输出前自检。
+- **采样**。参考图和普通生成默认 4 步、CFG 1。单独的 VAE 底图重绘仍至少 6 步，减少文字密集画面中的伪字。
+- **提示词**。主模型交付画面构思和图片编号，摘要模型独立撰写目标成图。chinoll 强调变动区域和保留细节，vision 可改变姿势、视角和场景。
 - **带文字的图只承诺写得下的字**：大致 ≥20px 的关键文字（用户名/标题/正文/按钮/金额/台词）逐字写进 `elements.text`；更小的字（时间戳/点赞数/菜单项/卡片小注）**不给元素、不承诺逐字**，一句话带过即可——这档字号在 1MP 画布上必然渲染成伪字。**验收标准是字形通顺 + 语义合理，不是逐字还原**。
 - **分辨率不放大（已证伪）**：用手写固定提示词做对照后确认，原生 912×848 就能把用户名/正文/点赞数全渲染对；之前「必须放大 1.5×」是摘要模型每次重写提示词造成的假象。`_edit_canvas_size()` 只做 16 对齐。
 - **真正的变量是摘要模型输出的稳定性**：同一底图 + 同一构思，两次调用给出的 elements 数、bbox 精度都不一样，渲染结果能差很多。对策：① 摘要模型与主对话**共享 `reasoning_effort`**；② 提示词给硬性框位规范（一文本块一框、框高≈字号 1.5 倍、徽章并进相邻框）；③ 改图首版没给 elements 就带提醒重试一次。
@@ -549,8 +586,8 @@ rg draw [force|on|auto|off]  # AI 画图开关
 rg draw <模型名>         # 切换画图工作流
 rg draw-XXXXXX          # 查询画图任务提示词
 rg manga [on|off|画风]   # 漫画模式
-rg moss <画面描述>       # 用 MOSS 画一张（可带参考图；独立通道，提示词由摘要模型撰写）
-rg moss on|off          # 开启/关闭聊天里的 MOSS 触发（关闭后只能用指令提交）
+rg xdraw moss <画面描述>   # 附图时默认编辑首图，模型须在本群白名单内
+
 rg nolimit [on|off]     # 内容限制解锁（每群独立）
 rg stat                 # 当日运行统计；rg stat reset 清空（管理员）
 rg help                 # 帮助
