@@ -261,6 +261,12 @@ class Config(BaseModel, extra=Extra.ignore):
     """数据文件目录"""
     NG_LOG_PATH: str
     """日志文件目录"""
+    CHAT_SAMPLE_GROUPS: List[str] = Field(default_factory=list)
+    """按群和模型保留少量完整对话样本。留空关闭。"""
+
+    @validator("CHAT_SAMPLE_GROUPS", pre=True, each_item=True)
+    def _normalize_sample_group(cls, value: Any) -> str:
+        return str(value).strip()
 
     ADMIN_USERID: List[str]
     """管理员QQ号"""
@@ -429,6 +435,7 @@ CONFIG_TEMPLATE = {
     'NG_DATA_PICKLE': False,  # 强制使用pickle
     'NG_DATA_PATH': "./data/naturel_gpt/",  # 数据文件目录
     'NG_LOG_PATH': "./data/naturel_gpt/logs/",  # 扩展目录
+    'CHAT_SAMPLE_GROUPS': [],  # 旧配置缺省不采集，由通用模板回填
 
     'ADMIN_USERID': ['123456'],  # 管理员QQ号
     'FORBIDDEN_USERS': ['123456'],   # 拒绝回应的QQ号
@@ -670,6 +677,8 @@ def _load_config_obj_from_file()->Config:
                         "model_vision": "deepseek-flash",
                         # 关闭思考：true 时响应规则注入 /no_think 指令（仅文档化默认值，读取处用 .get 兜底）
                         "no_think": False,
+                        # 中文内部推理提示：true 时要求分析、推理和自我检查全程使用中文
+                        "chinese_reasoning": False,
                         # 跨轮历史携带 reasoning_content：true 时持久化历史中的思考字段随请求发送
                         #（仅文档化默认值，读取处用 .get 兜底；provider 400 拒绝时自动剥离重试一次）
                         "keep_reasoning": False,

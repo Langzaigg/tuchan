@@ -21,7 +21,9 @@ from nonebot.adapters.onebot.v11 import (
 )
 
 import ATRI
+import httpx
 import time, json, random, os, io, datetime
+from ipaddress import ip_address
 
 from PIL import Image
 from collections import deque
@@ -36,7 +38,7 @@ file_path = KaLiveConfig.config['log_path']
 json_path = './data/kalive/kalive.json'
 jrlp_path = KaLiveConfig.config.get('jrlp_path', '')
 interval = KaLiveConfig.config['interval']  # 间隔5秒
-ddns_url = KaLiveConfig.config['ddns_url']
+ddns_url = KaLiveConfig.config.get('ddns_url')
 
 # 记录上次读取的位置
 global kalive_dic
@@ -341,15 +343,8 @@ async def response_sbhsk(bot: Bot, event: MessageEvent, args: Message = CommandA
                 res += f"\n\n上次登录用户：{log_info[-1]['name']}，登录ip：{log_info[-1]['host']}，时间：{log_info[-1]['started']}"
                 await bot.send_private_msg(user_id=event.get_session_id().split("_")[2], message=res.strip())
             if 'ddns' in text:
-                ip, status =  ip_ddns()
-                res = f"IP:{ip}"
-                if status == 'good':
-                    res += '\nDDNS已更新'
-                elif status == 'nochg':
-                    res += '\nDDNS未变化'
-                else:
-                    res += f'\n花生壳报错{status}'
-                await bot.send_private_msg(user_id=event.get_session_id().split("_")[2], message=res.strip())
+                res = await ip_ddns()
+                await bot.send_private_msg(user_id=event.get_session_id().split("_")[2], message=res)
 
             
         else:
@@ -464,6 +459,45 @@ def ip_ad():
     res = requests.get('http://myip.ipip.net', timeout=1).text
     return res
 
-def ip_ddns():
-    res = requests.get(ddns_url, timeout=1).text.split()
-    return res[-1], res[0]
+async def ip_ddns() -> str:
+    if not isinstance(ddns_url, str) or not ddns_url.strip():
+        return "未配置 KaLive.ddns_url"
+    try:
+        url = httpx.URL(ddns_url.strip())
+        if url.scheme not in ("http", "https") or not url.host:
+            return "KaLive.ddns_url 地址无效"
+        # 从请求 URL 中移除凭据，避免 HTTP 日志记录账号和密码。
+        auth = (url.username, url.password) if url.userinfo else None
+        # 花生壳按请求来源识别公网 IP，不能继承系统代理。
+        async with httpx.AsyncClient(trust_env=False, timeout=httpx.Timeout(10, connect=5)) as client:
+            response = await client.get(url.copy_with(userinfo=b""), auth=auth)
+    except httpx.InvalidURL:
+        return "KaLive.ddns_url 地址无效"
+    except httpx.TimeoutException:
+        return "DDNS 请求超时，请稍后重试"
+    except httpx.RequestError:
+        return "无法连接 DDNS 服务，请检查网络和更新地址"
+
+    if response.status_code == 401:
+        return "DDNS 认证失败，请检查花生壳账号和密码"
+    if not response.is_success:
+        return f"DDNS 更新失败（HTTP {response.status_code}）"
+
+    fields = response.text.split()
+    if not fields:
+        return "花生壳返回了空响应，请稍后重试"
+    status = fields[0]
+    if status == "badauth":
+        return "DDNS 认证失败，请检查花生壳账号和密码"
+    if status in ("nohost", "notfqdn", "badagent", "abuse", "dnserr", "911"):
+        return f"花生壳报错：{status}"
+    if status not in ("good", "nochg"):
+        return "花生壳返回了无法识别的响应"
+    result = "DDNS已更新" if status == "good" else "DDNS未变化"
+    if len(fields) == 1:
+        return result
+    try:
+        ip = ip_address(fields[1])
+    except ValueError:
+        return "花生壳返回的 IP 地址无效"
+    return f"IP:{ip}\n{result}"

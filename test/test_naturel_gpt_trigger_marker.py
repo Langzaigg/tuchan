@@ -167,6 +167,30 @@ class TriggerMarkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(idx, 0)
         self.assertIn("misuzu", content)
 
+    def test_chinese_reasoning_rule_is_opt_in(self):
+        default_rules = prompt.build_response_rules(False, False)
+        enabled_rules = prompt.build_response_rules(False, False, chinese_reasoning=True)
+        self.assertFalse(any("内部分析、推理和自我检查全程使用中文" in rule for rule in default_rules if rule))
+        self.assertTrue(any("内部分析、推理和自我检查全程使用中文" in rule for rule in enabled_rules if rule))
+
+    async def test_chinese_reasoning_follows_active_profile(self):
+        chat = Chat(make_history())
+        with patch.object(prompt.config, "get_profile", return_value={"chinese_reasoning": True}):
+            messages = await chat.get_chat_prompt_template(userid="1", chat_type="group", include_images=False)
+        self.assertIn("内部分析、推理和自我检查全程使用中文", messages[0]["content"])
+
+    async def test_extra_prompt_belongs_to_chat_even_when_model_is_shared(self):
+        chat = Chat(make_history())
+        profile = {"model": "shared", "extra_prompt": "本群的提示"}
+        with patch.object(prompt.TextGenerator.instance, "extra_prompt", "其他群的提示"), \
+                patch.object(prompt.config, "get_profile", return_value=profile):
+            messages = await chat.get_chat_prompt_template("1", include_images=False)
+            self.assertEqual(messages[1], {"role": "system", "content": "\n本群的提示"})
+            self.assertNotIn("其他群的提示", str(messages))
+            profile.pop("extra_prompt")
+            plain = await chat.get_chat_prompt_template("1", include_images=False)
+            self.assertEqual(plain, [messages[0], *messages[2:]])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -180,6 +180,7 @@ OPENAI_PROFILES:
 - `api_keys`：一个 profile 可填多个 key，**恒定优先使用第一个**。只有出现 key 自身的问题（401/403 鉴权失败、402 额度耗尽、429 限流）才顺延到下一个 key，并把失败的 key 冷却 5 分钟；冷却到期自动回到第一个 key。参数错误、超时等与 key 无关的错误不会换 key。
 - `extra_prompt`：模型专用追加提示词，会注入到 System 2 末尾，用于特定模型调优。
 - `reasoning_effort`：可选，主对话的思考强度（`low` / `medium` / `high` / `max`），不配则请求里完全不传；摘要/印象用 `reasoning_effort_mini` 单独配置，二者互不带跑。
+- `chinese_reasoning`：`true` 时在主对话系统提示中要求内部分析、推理和自我检查全程使用中文（默认 `false`）；最终回复仍跟随用户与角色所需的语言，摘要/印象及 `model_mini` 不受影响。
 - `gif_mode`：动图输入方式，可选 `auto`（默认）、`video`、`contact_sheet`、`first_frame`。`auto` 对所有视觉模型统一使用时序拼图；`video` 只用于已确认兼容 `video_url` 的端点。
 - `no_think`：`true` 时在响应规则中注入 `/no_think` 指令，用于显式关闭模型思考（默认 `false`）。
 - `keep_reasoning`：`true` 时跨轮持久化历史中的 `reasoning_content` 随请求发送（默认 `false`，provider 400 拒绝时自动剥离重试一次）；同一轮工具循环内的思考链始终保留。

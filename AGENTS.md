@@ -50,6 +50,7 @@ data/                                         # 运行数据，勿直接编辑�
 - `OPENAI_PROFILES.default` 是真实 profile 名的**字符串指针**。解析顺序：会话选择 → default 指针 → 旧 `OPENAI_ACTIVE_PROFILE` → 首个真实 profile。
 - 所有 profile 读取走 `config.get_profile(name)`；不要直接 `.get(OPENAI_PROFILES)`。`rg model` 只改会话选择，不改全局默认。
 - 请求级 profile 快照固定本轮模型、URL、代理、key、多模态和流式设置，避免并发切换污染工具后续轮。`reasoning_effort` 仅主对话，`reasoning_effort_mini` 仅摘要/印象；未配置就不发送。
+- `chinese_reasoning` 是 profile 级中文内部推理提示开关，默认关闭；只约束分析、推理和自我检查的语言，不改变最终回复语言，也不作用于摘要/印象。
 - profile `gif_mode` 支持 `auto/video/contact_sheet/first_frame`；`auto` 对全部视觉模型统一用拼图，原生视频只在明确配置 `video` 的兼容端点启用。
 - 采样参数和 `max_tokens` 均为“配了才发”，无代码兜底值。`max_summary_tokens` 只是摘要字数软目标，不是 API 参数。
 - `postprocess` 支持 `strip_thought_prefix`、`think_leak_retry`、`no_think`、`keep_reasoning`、`no_stream`；旧布尔字段仍兼容。
